@@ -263,9 +263,8 @@ const QueueItem = memo(function QueueItem({
       // First attempt: the title already says it; later ones are auto-retries.
       const attempt = task.phase.attempt ?? 1;
       substatus = attempt > 1 ? t("phase_retry", { n: attempt - 1 }) : null;
-    } else {
-      substatus = t("phase_running");
     }
+    // Otherwise the "Generating" title already says it.
   } else if (task.status === "cancelling") {
     substatus = t("phase_cancelling");
   }
