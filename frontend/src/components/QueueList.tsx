@@ -251,7 +251,8 @@ const QueueItem = memo(function QueueItem({
   // Fine-grained live status line (delaying / queued / sent / retrying).
   let substatus: string | null = null;
   if (task.status === "pending") {
-    substatus = undoLeft > 0 ? t("phase_delaying") : t("phase_queued");
+    // While the undo countdown runs, its button already says everything.
+    substatus = undoLeft > 0 ? null : t("phase_queued");
   } else if (task.status === "running") {
     if (task.phase?.phase === "retrying") {
       substatus = t("phase_retrying", {
@@ -259,7 +260,9 @@ const QueueItem = memo(function QueueItem({
         n: task.phase.delay ?? 0,
       });
     } else if (task.phase?.phase === "sent") {
-      substatus = t("phase_sent", { n: task.phase.attempt ?? 1 });
+      // First attempt: the title already says it; later ones are auto-retries.
+      const attempt = task.phase.attempt ?? 1;
+      substatus = attempt > 1 ? t("phase_retry", { n: attempt - 1 }) : null;
     } else {
       substatus = t("phase_running");
     }

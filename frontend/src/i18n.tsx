@@ -415,9 +415,8 @@ const zh: Dict = {
   undo_send_seconds: "发送延迟（秒）",
   undo_send_seconds_hint: "倒计时内撤回不产生费用；0 = 立即发送。",
   aborted_fallback: "已取消。",
-  phase_delaying: "延迟发送中…",
-  phase_queued: "排队中 · 等待空位",
-  phase_sent: "已发送 · 第 {n} 次尝试",
+  phase_queued: "等前面的任务完成后开始",
+  phase_retry: "第 {n} 次重试",
   phase_retrying: "重试中（{code}）· 约 {n} 秒后",
   phase_running: "生成中…",
   phase_cancelling: "取消中 · 正在完成当前尝试（不再重试）",
@@ -615,7 +614,7 @@ const zh: Dict = {
 
   skip_if_preceding_succeeds: "自动跳过",
   skip_if_preceding_succeeds_title: "若正在生成的任务成功则跳过此任务",
-  skipped_by_preceding_success: "已跳过：前置任务已成功生成",
+  skipped_by_preceding_success: "前面的任务已成功",
   attempts: "重试次数",
   attempts_hint:
     "一次提交排入 N 个相同任务：第一个按当前“自动跳过”设置，其余自动开启自动跳过——任意一次成功后，本组剩余任务自动跳过，不影响后续其它任务。",
@@ -1396,9 +1395,8 @@ const en: Dict = {
   undo_send_seconds_hint:
     "Counts down before calling the generation service; cancelling within the window = no charge. 0 = send immediately.",
   aborted_fallback: "Cancelled.",
-  phase_delaying: "Delaying send…",
-  phase_queued: "Queued · waiting for a slot",
-  phase_sent: "Sent · attempt {n}",
+  phase_queued: "Starts when another finishes",
+  phase_retry: "Retry {n}",
   phase_retrying: "Retrying ({code}) · in ~{n}s",
   phase_running: "Generating…",
   phase_cancelling: "Cancelling · finishing the current attempt (no more retries)",
@@ -1595,7 +1593,7 @@ const en: Dict = {
 
   skip_if_preceding_succeeds: "Auto-skip",
   skip_if_preceding_succeeds_title: "Skip if the running task succeeds",
-  skipped_by_preceding_success: "Skipped: preceding task succeeded",
+  skipped_by_preceding_success: "An earlier task succeeded",
   attempts: "Tries",
   attempts_hint:
     "One submit enqueues N copies of this task: the first uses the Auto-skip toggle, the rest are auto-skip. The first success cancels the remaining copies of this task only — later tasks are unaffected.",
