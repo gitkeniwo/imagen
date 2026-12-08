@@ -22,7 +22,6 @@ export interface LibraryTileActions {
   unpick(img: ImageRow): void;
   star(img: ImageRow): void;
   download(img: ImageRow): void;
-  remove(img: ImageRow): void;
   pressStart(event: PointerEvent, img: ImageRow, index: number): void;
   pressMove(event: PointerEvent): void;
   pressEnd(): void;
@@ -179,14 +178,6 @@ function LibraryTile({
             label={t("download")}
             onClick={() => actions.download(img)}
           />
-          {!picker && (
-            <IconButton
-              variant="overlay"
-              icon="delete"
-              label={t("delete")}
-              onClick={() => actions.remove(img)}
-            />
-          )}
         </div>
       )}
     </div>

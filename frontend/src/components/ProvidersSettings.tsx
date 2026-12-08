@@ -292,7 +292,14 @@ export default function ProvidersSettings({
                     />
                   </div>
                 </div>
-                <div className="settings-callout">{t("settings_adc_hint")}</div>
+                {statusOf(info) === "ready" ? (
+                  <details className="settings-disclosure">
+                    <summary>{t("settings_adc_setup")}</summary>
+                    <div className="settings-callout">{t("settings_adc_hint")}</div>
+                  </details>
+                ) : (
+                  <div className="settings-callout">{t("settings_adc_hint")}</div>
+                )}
               </div>
             ) : (
               <div className="provider-fields">

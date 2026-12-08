@@ -53,3 +53,14 @@ Left out of `docs/plans/series-v2.md` on purpose; each is independent.
 - **Branch tree.** A git-like tree of which version a try was derived from.
   Much larger than v2's linear Changes view; only if the linear view proves
   insufficient.
+
+## One accent color
+
+The UI chrome uses several near-identical accents: an indigo for selected
+states, tags and notes, a separate blue for the selection ring, and another
+blue for "running". Settle on one accent for interactive and selected states
+and keep tags neutral, so the images stay the strongest color on screen. In the
+desktop app (WKWebView) the accent could follow the macOS system accent through
+the CSS `AccentColor` system color, with the current value as a fallback for
+browsers that lack it. Status colors (success / blocked / error) stay as they
+are.
