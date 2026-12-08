@@ -2617,6 +2617,11 @@ button.settings-option:hover:not(:disabled) { border-color: var(--ui-accent-line
   padding: 12px 14px; border-radius: var(--radius-md); background: var(--sidebar-bg);
   font-size: var(--fs-sm); color: var(--muted); line-height: 1.6;
 }
+.settings-disclosure > summary {
+  cursor: pointer; width: fit-content; font-size: var(--fs-sm); color: var(--muted); user-select: none;
+}
+.settings-disclosure > summary:hover { color: var(--text); }
+.settings-disclosure[open] > summary { margin-bottom: 8px; }
 .settings-actions { display: flex; justify-content: flex-end; }
 
 /* Settings › Providers: compact provider rail + detail form. */

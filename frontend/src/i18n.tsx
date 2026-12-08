@@ -141,6 +141,7 @@ const zh: Dict = {
   settings_location: "Location",
   settings_adc_hint:
     "前置条件：在本机运行 `gcloud auth application-default login` 和 `... set-quota-project <PROJECT_ID>`，账号需具备 Vertex AI User 角色并已启用 aiplatform API。Location 通常填 `global`。",
+  settings_adc_setup: "配置说明",
   settings_reveal_library: "在 Finder 中显示",
   cancel: "取消",
   confirm: "确定",
@@ -1109,6 +1110,7 @@ const en: Dict = {
   settings_location: "Location",
   settings_adc_hint:
     "Prerequisite: run `gcloud auth application-default login` and `... set-quota-project <PROJECT_ID>` on this machine, with the Vertex AI User role and the aiplatform API enabled. Location is usually `global`.",
+  settings_adc_setup: "Setup instructions",
   settings_reveal_library: "Show in Finder",
   cancel: "Cancel",
   confirm: "Confirm",
