@@ -153,7 +153,7 @@ export default function RemoteSettings() {
           <span className="rm-card-title">
             {t("remote_title")}
             <span className={`rm-chip ${on ? "ok" : "neutral"}`}>
-              {on && <span className="rm-dot live" />}
+              {on && <span className="rm-dot" />}
               {on ? t("remote_on") : t("remote_off")}
             </span>
           </span>

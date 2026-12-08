@@ -158,7 +158,7 @@ export default function RemoteIndicator({ onOpenSettings }: { onOpenSettings: ()
           : s.state === "no_code" ? <span className="rm-pill-label">{t("remote_no_code")}</span>
           : s.state === "off" ? null
           : s.state === "active" ? <><span className="rm-pill-label">{t("remote_pill")}</span><span className="rm-count">{n}</span></>
-          : <><span className="rm-pill-label">{t("remote_pill")}</span><span className="rm-dot live soft" /></>}
+          : <><span className="rm-pill-label">{t("remote_pill")}</span><span className="rm-dot" /></>}
       </button>
 
       {open && (
@@ -316,7 +316,7 @@ export function RemoteChip() {
           </>
         ) : (
           <>
-            <span className="rm-dot live" />
+            <span className="rm-dot" />
             <Icon name="laptop" size="sm" />
             <span className="rm-host">{hostName}</span>
             {role === "admin" && <Icon name="shield" size="sm" className="rm-admin-mark" />}

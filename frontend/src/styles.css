@@ -3014,15 +3014,8 @@ button.settings-option:hover:not(:disabled) { border-color: var(--ui-accent-line
 
 /* ===== remote access (LAN) ===== */
 .rm-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
-.rm-dot.live { position: relative; }
-.rm-dot.live::after {
-  content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid var(--ok);
-  opacity: 0; animation: rm-ping 1.8s ease-out infinite;
-}
 @keyframes rm-ping { 0% { transform: scale(0.5); opacity: 0.7; } 100% { transform: scale(1.6); opacity: 0; } }
-.rm-dot.soft::after { inset: -3px; border-width: 1.5px; animation: rm-ping-soft 2.6s ease-out infinite; }
-@keyframes rm-ping-soft { 0% { transform: scale(0.7); opacity: 0.4; } 100% { transform: scale(1.4); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .rm-dot.live::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .rm-radio-live::after { animation: none; } }
 .rm-chip {
   display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: var(--radius-full);
   font-size: var(--fs-xs); font-weight: 600; border: 1px solid transparent; white-space: nowrap;
