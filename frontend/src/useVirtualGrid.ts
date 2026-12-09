@@ -1,20 +1,20 @@
 import {
   type RefObject,
   useCallback,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import {
-  firstVisibleRowAtY as geometryFirstVisibleRowAtY,
   itemTop as geometryItemTop,
   rowAtY as geometryRowAtY,
   rowTop as geometryRowTop,
+  sameVisibleRows,
   sectionRowsFor,
   totalGridHeight,
   type VirtualGridGeometry,
+  visibleRows,
 } from "./virtualGridGeometry";
 
 /**
@@ -32,6 +32,11 @@ import {
  * and `rowHeight = itemHeight(tileWidth) + gap`. The gap is read from the
  * window's computed `column-gap`; item and section heights can be read from
  * CSS by the caller, so CSS stays the single source of truth.
+ *
+ * Scrolling commits state only when the visible rows change (or the
+ * geometry does), not on every scrolled pixel: everything rendered is a
+ * function of the visible rows. The exact position is read from the scroller
+ * whenever it is needed (anchors, `scrollToIndex`).
  */
 
 export type ScrollAlign = "start" | "nearest" | "center";
@@ -96,6 +101,11 @@ export function useVirtualGrid({
   const insetRef = useRef(topInset);
   insetRef.current = topInset;
   const [m, setM] = useState<Metrics>({ width: 0, viewport: 0, gap: 10, viewTop: 0 });
+  // The metrics of the latest render. Unchanged metrics are dropped before
+  // `setM`: an updater that returns the previous state can still re-run the
+  // whole page component before React bails out.
+  const mRef = useRef(m);
+  mRef.current = m;
 
   const cols = Math.max(1, columns ?? Math.floor((m.width + m.gap) / (minTile + m.gap)));
   const tileWidth = m.width > 0 ? (m.width - m.gap * (cols - 1)) / cols : 0;
@@ -146,27 +156,48 @@ export function useVirtualGrid({
     return grid.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
   }, []);
 
-  const measure = useCallback(() => {
+  // The window's `column-gap`, read again on resize and whenever the window
+  // element is replaced (History's grid/list switch), not on every scroll.
+  const gapRef = useRef<{ el: HTMLDivElement | null; gap: number } | null>(null);
+
+  const update = useCallback((fresh: boolean) => {
     const grid = gridRef.current;
     const scroller = scrollerRef.current;
     if (!grid || !scroller) return;
     const win = windowRef.current;
-    const gapRaw = win ? parseFloat(getComputedStyle(win).columnGap) : NaN;
-    const gap = Number.isFinite(gapRaw) ? gapRaw : 10;
+    let gap = gapRef.current?.gap ?? 10;
+    if (fresh || gapRef.current?.el !== win) {
+      const gapRaw = win ? parseFloat(getComputedStyle(win).columnGap) : NaN;
+      gap = Number.isFinite(gapRaw) ? gapRaw : 10;
+      gapRef.current = { el: win, gap };
+    }
     const width = grid.clientWidth;
     // A hidden panel (the phone tab bar keeps them mounted) reports 0; fall
     // back to the window so the first screen is ready when it is shown.
     const viewport = (scroller.clientHeight || window.innerHeight) - inset();
     const viewTop = scroller.scrollTop - gridTop() + inset();
-    setM((prev) =>
-      prev.width === width &&
-      prev.gap === gap &&
-      prev.viewport === viewport &&
-      Math.abs(prev.viewTop - viewTop) < 1
-        ? prev
-        : { width, gap, viewport, viewTop },
-    );
+    const prev = mRef.current;
+    if (prev.width === width && prev.gap === gap && prev.viewport === viewport) {
+      // Same layout: keep the stored position (and skip the render) while
+      // the same rows are on screen. The geometry is the latest render's; a
+      // geometry change re-checks after that render (see below).
+      const geometry = geometryRef.current;
+      const same =
+        geometry.rowHeight > 0
+          ? sameVisibleRows(
+              visibleRows(geometry, prev.viewTop, viewport),
+              visibleRows(geometry, viewTop, viewport),
+            )
+          : Math.abs(prev.viewTop - viewTop) < 1;
+      if (same) return;
+    }
+    const next = { width, gap, viewport, viewTop };
+    // Two updates before the next render: the second compares against the
+    // first, not the stale render.
+    mRef.current = next;
+    setM(next);
   }, [gridTop]);
+  const measure = useCallback(() => update(true), [update]);
 
   // The first visible tile, kept up to date so a change of density or width
   // can put it back where it was.
@@ -202,12 +233,14 @@ export function useVirtualGrid({
     // webview) must not stall every later update, so a timer races it.
     let frame = 0;
     let timer = 0;
+    let resized = false;
     const run = () => {
       if (frame) cancelAnimationFrame(frame);
       if (timer) window.clearTimeout(timer);
       frame = 0;
       timer = 0;
-      measure();
+      update(resized);
+      resized = false;
       trackAnchor();
     };
     const onScroll = () => {
@@ -215,9 +248,13 @@ export function useVirtualGrid({
       frame = requestAnimationFrame(run);
       timer = window.setTimeout(run, 50);
     };
+    const onResize = () => {
+      resized = true;
+      onScroll();
+    };
     const target: HTMLElement | Window = scroller === document.scrollingElement ? window : scroller;
     target.addEventListener("scroll", onScroll, { passive: true });
-    const ro = new ResizeObserver(onScroll);
+    const ro = new ResizeObserver(onResize);
     ro.observe(grid);
     ro.observe(scroller);
     measure();
@@ -227,7 +264,7 @@ export function useVirtualGrid({
       if (frame) cancelAnimationFrame(frame);
       if (timer) window.clearTimeout(timer);
     };
-  }, [measure, trackAnchor]);
+  }, [measure, update, trackAnchor]);
 
   useLayoutEffect(() => {
     const target = topInsetTarget?.current;
@@ -306,17 +343,9 @@ export function useVirtualGrid({
   );
 
   // Visible and rendered rows. Overscan is about one screen each way.
-  const firstVisibleRow =
-    rowHeight > 0
-      ? geometryFirstVisibleRowAtY(geometry, Math.max(0, m.viewTop))
-      : 0;
-  const lastVisibleRow =
-    rowHeight > 0
-      ? Math.max(
-          firstVisibleRow,
-          geometryRowAtY(geometry, m.viewTop + m.viewport - 1),
-        )
-      : 0;
+  const visible = visibleRows(geometry, m.viewTop, m.viewport);
+  const firstVisibleRow = visible.first;
+  const lastVisibleRow = visible.last;
   const overscan = rowHeight > 0 ? Math.max(2, Math.ceil(m.viewport / rowHeight)) : 2;
   const startRow = rows === 0 ? 0 : Math.min(rows - 1, Math.max(0, firstVisibleRow - overscan));
   const endRow = rows === 0 ? -1 : Math.min(rows - 1, lastVisibleRow + overscan);
@@ -325,8 +354,14 @@ export function useVirtualGrid({
   // worth of rows so the first paint has something to show.
   const measured = m.width > 0;
 
-  useEffect(() => {
-    if (!measured) measure();
+  // After every commit, before the browser gets control back. The page's
+  // own render can change what this grid depends on: the count or row height,
+  // or the sticky header above it (select mode adds a bar). The
+  // ResizeObservers only report a header change after that frame, so the DOM
+  // would briefly keep rows for the old viewport. `update` sets state only
+  // when the visible rows or the layout changed, so this rarely re-renders.
+  useLayoutEffect(() => {
+    update(!measured);
   });
 
   return {
@@ -342,7 +377,7 @@ export function useVirtualGrid({
     sectionHeaderHeight: headerHeight,
     totalHeight,
     sectionRows,
-    atTop: m.viewTop < rowHeight,
+    atTop: visible.atTop,
     startRow,
     endRow,
     // Rendered tile range [startIndex, endIndex] (inclusive, may be empty).

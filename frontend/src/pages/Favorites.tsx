@@ -77,6 +77,8 @@ export default function Favorites({
   ) => void;
   compact?: boolean;
   refreshKey?: number;
+  // Tells the app the data changed. The app then bumps `refreshKey` of every
+  // list, this one included.
   onChanged?: () => void;
   phone?: boolean;
 }) {
@@ -214,11 +216,15 @@ export default function Favorites({
     }
   };
 
+  // A change other panels must see. `onChanged` comes back as a new
+  // `refreshKey`, so it refreshes this list too: calling `refresh()` as well
+  // would load it twice.
+  const changed = () => (onChanged ? onChanged() : void refresh());
+
   const unfavorite = async (img: ImageRow) => {
     try {
       await api.patchImage(img.id, { starred: false });
-      void refresh();
-      onChanged?.();
+      changed();
     } catch (e) {
       toast(t("op_failed", { msg: (e as Error).message }));
     }
@@ -229,8 +235,7 @@ export default function Favorites({
     try {
       await api.patchImage(img.id, { starred: next });
       img.starred = next ? 1 : 0;
-      void refresh();
-      onChanged?.();
+      changed();
     } catch (e) {
       toast(t("op_failed", { msg: (e as Error).message }));
     }
@@ -241,10 +246,7 @@ export default function Favorites({
     else onUseAsRef?.(img);
   };
 
-  const series = useSeriesActions(() => {
-    void refresh();
-    onChanged?.();
-  });
+  const series = useSeriesActions(changed);
 
   const openFavoriteMenu = (
     generation: Generation,

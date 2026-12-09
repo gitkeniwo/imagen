@@ -400,28 +400,40 @@ export function parseJumpInput(raw: string, total: number): JumpInput | null {
 
 const locale = (lang: Lang) => (lang === "zh" ? "zh-CN" : "en-US");
 
+// Building an Intl.DateTimeFormat is expensive; reuse one per locale + options.
+const formatters = new Map<string, Intl.DateTimeFormat>();
+function dtf(loc: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = loc + JSON.stringify(options);
+  let f = formatters.get(key);
+  if (!f) {
+    f = new Intl.DateTimeFormat(loc, options);
+    formatters.set(key, f);
+  }
+  return f;
+}
+
 export function formatMonthYear(day: string, lang: Lang): string {
-  return new Intl.DateTimeFormat(locale(lang), {
+  return dtf(locale(lang), {
     year: "numeric",
     month: lang === "zh" ? "long" : "short",
   }).format(dateOfDay(day));
 }
 
 export function formatMonthLong(year: number, month: number, lang: Lang): string {
-  return new Intl.DateTimeFormat(locale(lang), {
+  return dtf(locale(lang), {
     year: "numeric",
     month: "long",
   }).format(new Date(year, month, 1, 12));
 }
 
 export function formatMonthShort(month: number, lang: Lang): string {
-  return new Intl.DateTimeFormat(locale(lang), { month: lang === "zh" ? "numeric" : "short" }).format(
+  return dtf(locale(lang), { month: lang === "zh" ? "numeric" : "short" }).format(
     new Date(2026, month, 1, 12),
   );
 }
 
 export function formatDayLong(day: string, lang: Lang): string {
-  return new Intl.DateTimeFormat(locale(lang), {
+  return dtf(locale(lang), {
     year: "numeric",
     month: lang === "zh" ? "long" : "short",
     day: "numeric",
@@ -433,7 +445,7 @@ export function weekdayNames(lang: Lang): string[] {
   // 2026-03-02 is a Monday.
   const monday = new Date(2026, 2, 2, 12);
   return Array.from({ length: 7 }, (_, i) =>
-    new Intl.DateTimeFormat(locale(lang), { weekday: "short" }).format(
+    dtf(locale(lang), { weekday: "short" }).format(
       new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i, 12),
     ),
   );
