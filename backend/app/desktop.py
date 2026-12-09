@@ -130,14 +130,16 @@ def main() -> int:
     if __package__ in (None, ""):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-    # Validate the library, take the single-instance lock, and back it up
-    # BEFORE importing app.main/app.db or running init_storage.  An invalid
-    # path therefore cannot be created or initialized as a side effect.
+    # Validate the library and take the single-instance lock BEFORE importing
+    # app.main/app.db or running init_storage.  An invalid path therefore
+    # cannot be created or initialized as a side effect.  The daily backup is
+    # taken here too when init_storage still has data to migrate; otherwise it
+    # is deferred to a background thread once the server is up.
     try:
-        from app.library import LibraryError, prepare_library
+        from app.library import LibraryError, prepare_library, start_deferred_backup
 
         library_path, library_mode = prepare_library(
-            data_dir, os.environ.get("IMAGEN_LIBRARY_MODE") or "auto"
+            data_dir, os.environ.get("IMAGEN_LIBRARY_MODE") or "auto", defer_backup=True
         )
     except LibraryError as exc:
         return _fail(str(exc), exc.code)
@@ -153,6 +155,9 @@ def main() -> int:
     )
 
     from app.main import app
+
+    # Registered last, so it runs after init_storage and the remote startup.
+    app.add_event_handler("startup", start_deferred_backup)
 
     server = build_server(app, port)
     start_parent_watch(server)

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from .schema_version import SCHEMA_VERSION
+
 # data/ lives at backend/data; override with IMAGEN_DATA_DIR for isolated runs
 # (e.g. tests/verification) so real data is never touched.
 DATA_DIR = Path(
@@ -182,24 +184,36 @@ def place_by_time_sql(target: str) -> str:
     are ignored, so a batch can be placed one row at a time. Shared by the
     triggers below and by the migration, so every writer — assign, import,
     manual create, record edit — follows the same rule.
+    ``series_order.time_positions`` is the same rule for a whole batch at once
+    (bulk assign / restore); keep the two in step.
+
+    The value is computed in nested derived tables so that ``older`` (a scan
+    of the series) runs once per row instead of being inlined into every
+    COALESCE branch and into ``nxt``. The ``LIMIT 1`` on those tables is
+    load-bearing: it stops SQLite's query flattener from substituting the
+    subqueries back into each reference.
     """
-    me, p, n = "generations", "p", "n"
+    p, n, step = "p", "n", SERIES_POS_STEP
+    me = (
+        f"SELECT me.id AS mid, me.series_id AS sid, {_sort_at('me')} AS mk "
+        f"FROM generations me WHERE me.id = generations.id LIMIT 1"
+    )
     older = (
         f"SELECT MAX({p}.series_pos) FROM generations {p} "
-        f"WHERE {p}.series_id = {me}.series_id AND {p}.id != {me}.id "
+        f"WHERE {p}.series_id = sid AND {p}.id != mid "
         f"AND {p}.series_pos IS NOT NULL "
-        f"AND ({_sort_at(p)} < {_sort_at(me)} "
-        f"OR ({_sort_at(p)} = {_sort_at(me)} AND {p}.id < {me}.id))"
+        f"AND ({_sort_at(p)} < mk OR ({_sort_at(p)} = mk AND {p}.id < mid))"
     )
     nxt = (
         f"SELECT MIN({n}.series_pos) FROM generations {n} "
-        f"WHERE {n}.series_id = {me}.series_id AND {n}.id != {me}.id "
-        f"AND {n}.series_pos > COALESCE(({older}), -1e300)"
+        f"WHERE {n}.series_id = sid AND {n}.id != mid "
+        f"AND {n}.series_pos > COALESCE(o, -1e300)"
     )
-    step = SERIES_POS_STEP
     return (
-        f"UPDATE generations SET series_pos = COALESCE("
-        f"(({older}) + ({nxt})) / 2.0, ({older}) + {step}, ({nxt}) - {step}, {step}) "
+        f"UPDATE generations SET series_pos = ("
+        f"SELECT COALESCE((o + x) / 2.0, o + {step}, x - {step}, {step}) FROM ("
+        f"SELECT o, ({nxt}) AS x FROM ("
+        f"SELECT mid, sid, ({older}) AS o FROM ({me}) LIMIT 1))) "
         f"WHERE id = {target} AND series_id IS NOT NULL"
     )
 
@@ -209,18 +223,30 @@ def place_by_time_sql(target: str) -> str:
 # /api/generate inserts with an explicit series_pos (max + STEP: new attempts
 # always go last), which the insert trigger leaves alone. Renumbering when
 # gaps get too small is done in Python (series_order.renumber_if_tight).
+# Bulk filing (series_order.time_positions) computes the same positions in one
+# pass and writes series_id together with a new, non-NULL series_pos; the
+# update trigger leaves such a row alone. Every other change of series_id —
+# alone, or with series_pos unchanged / NULL — is placed here as before.
+# The triggers are dropped and recreated on start so existing libraries pick
+# up changes to their SQL; one transaction, so no write slips in between.
 SERIES_POS_TRIGGERS = f"""
-CREATE TRIGGER IF NOT EXISTS trg_generations_series_pos_insert
+BEGIN;
+DROP TRIGGER IF EXISTS trg_generations_series_pos_insert;
+DROP TRIGGER IF EXISTS trg_generations_series_pos_update;
+CREATE TRIGGER trg_generations_series_pos_insert
 AFTER INSERT ON generations
 WHEN NEW.series_id IS NOT NULL AND NEW.series_pos IS NULL
 BEGIN {place_by_time_sql("NEW.id")}; END;
-CREATE TRIGGER IF NOT EXISTS trg_generations_series_pos_update
+CREATE TRIGGER trg_generations_series_pos_update
 AFTER UPDATE OF series_id ON generations
 WHEN NEW.series_id IS NOT OLD.series_id
+    AND NOT (NEW.series_id IS NOT NULL AND NEW.series_pos IS NOT NULL
+             AND NEW.series_pos IS NOT OLD.series_pos)
 BEGIN
     UPDATE generations SET series_pos = NULL WHERE id = NEW.id;
     {place_by_time_sql("NEW.id")};
 END;
+COMMIT;
 """
 
 
@@ -283,6 +309,23 @@ WHEN NEW.series_id IS NOT NULL
     AND (SELECT kind FROM series WHERE id = NEW.series_id) IS NOT 'series'
 BEGIN SELECT RAISE(ABORT, 'series_id must point at a series'); END;
 CREATE INDEX IF NOT EXISTS idx_generations_series_pos ON generations(series_id, series_pos);
+-- Newest records of each series in History order (series list strip/cover).
+CREATE INDEX IF NOT EXISTS idx_generations_series_sort
+    ON generations(series_id, {GENERATION_SORT_AT}, id);
+-- "Does this series still output that image" (marks, cover candidates).
+CREATE INDEX IF NOT EXISTS idx_generations_series_output
+    ON generations(series_id, output_image_id);
+-- Partial indexes for the repair steps _migrate runs on every start, so that
+-- on an up-to-date library they read a handful of index entries instead of
+-- scanning every generation. Each WHERE must stay textually identical to the
+-- query in _migrate, or SQLite will not use the index. They are nearly always
+-- empty: only interrupted requests, legacy notes and odd timestamps land here.
+CREATE INDEX IF NOT EXISTS idx_generations_running
+    ON generations(id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_generations_legacy_note
+    ON generations(id) WHERE status = 'note';
+CREATE INDEX IF NOT EXISTS idx_generations_odd_created_at
+    ON generations(created_at) WHERE created_at NOT GLOB '{_CANONICAL_TS_GLOB}';
 """ + SERIES_POS_TRIGGERS
 
 
@@ -310,6 +353,12 @@ def init_storage() -> None:
         conn.executescript(SCHEMA)
         _migrate(conn)
         conn.executescript(INDEXES)
+        # Only after every step above succeeded: app.library reads this to
+        # tell a library that still needs migrating (back up first, before
+        # this runs) from one that does not (back up in the background).
+        # Never lowered, so a newer build's stamp survives an older build.
+        if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
 
 
 def _migrate(conn) -> None:
@@ -388,10 +437,12 @@ def _migrate(conn) -> None:
     # History sorts by created_at as text. Older rows may lack microseconds
     # ("…:00+00:00"), use "Z", or carry a non-UTC offset from a manual entry;
     # rewrite those to the canonical form. Unparsable values are left alone.
+    # The pattern is inlined (not bound) so idx_generations_odd_created_at
+    # applies; this runs on every start because an older build sharing the
+    # library (Docker) can still write such rows.
     odd = conn.execute(
         "SELECT id, created_at FROM generations "
-        "WHERE created_at IS NOT NULL AND created_at NOT GLOB ?",
-        (_CANONICAL_TS_GLOB,),
+        f"WHERE created_at IS NOT NULL AND created_at NOT GLOB '{_CANONICAL_TS_GLOB}'"
     ).fetchall()
     for row in odd:
         try:
@@ -405,6 +456,7 @@ def _migrate(conn) -> None:
 
     # A process restart necessarily interrupts every in-flight request. Keep
     # its prompt/history record, but do not leave a permanent "waiting" card.
+    # Uses idx_generations_running.
     conn.execute(
         """UPDATE generations
            SET status = 'error',
@@ -416,6 +468,7 @@ def _migrate(conn) -> None:
     # Notes used to be represented as generation rows. Copy them into the
     # dedicated draft domain without deleting or modifying the originals. The
     # unique legacy_generation_id makes this migration safe to run repeatedly.
+    # Uses idx_generations_legacy_note.
     notes = conn.execute(
         "SELECT * FROM generations WHERE status = 'note' ORDER BY id"
     ).fetchall()

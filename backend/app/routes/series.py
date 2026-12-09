@@ -35,6 +35,10 @@ _FINISHED = ("success", "blocked", "error", "aborted")
 _SORT_G = GENERATION_SORT_AT.replace("created_at", "g.created_at")
 
 
+def _sort_at(alias: str) -> str:
+    return GENERATION_SORT_AT.replace("created_at", f"{alias}.created_at")
+
+
 def _clean_name(name: str | None) -> str:
     cleaned = " ".join((name or "").split())
     if not cleaned:
@@ -136,100 +140,117 @@ def _empty_stats() -> dict:
 
 
 def _stats(conn, ids: list[int] | None = None) -> dict[int, dict]:
-    """Per-series counters, recent status strip and collage cover."""
+    """Per-series counters, recent status strip and collage cover.
+
+    Counting and picking happen in SQL: only the counts, the last STRIP_LEN
+    statuses and at most COVER_LEN candidate images per series reach Python.
+    """
     where, params = "series_id IS NOT NULL", []
-    mark_where, mark_params = "1 = 1", []
-    pick_where = "1 = 1"
-    series_where, series_params = "", []
     if ids is not None:
         if not ids:
             return {}
         where = f"series_id IN ({','.join('?' * len(ids))})"
-        mark_where = where
-        pick_where = "sm.series_id IN (" + ",".join("?" * len(ids)) + ")"
-        series_where = f"AND s.id IN ({','.join('?' * len(ids))})"
         params = list(ids)
-        mark_params = list(ids)
-        series_params = list(ids)
     out: dict[int, dict] = {}
-    rows = conn.execute(
-        f"""SELECT series_id, status, created_at FROM generations
-            WHERE {where} AND status != 'note'
-            ORDER BY {GENERATION_SORT_AT} ASC, id ASC""",
-        params,
-    ).fetchall()
-    for r in rows:
-        s = out.setdefault(r["series_id"], _empty_stats())
-        s["records"] += 1
-        st = r["status"]
-        if st in _FINISHED:
-            s["tries"] += 1
-            s[st] += 1
-            s["strip"].append(st)
-        elif st == "running":
-            s["running"] += 1
-        if r["created_at"] and (s["last_at"] is None or r["created_at"] > s["last_at"]):
-            s["last_at"] = r["created_at"]
-    for s in out.values():
-        s["strip"] = s["strip"][-STRIP_LEN:]
-
     for r in conn.execute(
-        f"SELECT series_id, COUNT(*) c, MAX(updated_at) u FROM drafts WHERE {where} GROUP BY series_id",
+        f"""SELECT series_id, status, COUNT(*) AS c, MAX(NULLIF(created_at, '')) AS last_at
+            FROM generations WHERE {where} AND status != 'note'
+            GROUP BY series_id, status""",
         params,
     ).fetchall():
         s = out.setdefault(r["series_id"], _empty_stats())
-        s["drafts"] = r["c"]
+        s["records"] += r["c"]
+        st = r["status"]
+        if st in _FINISHED:
+            s["tries"] += r["c"]
+            s[st] += r["c"]
+        elif st == "running":
+            s["running"] += r["c"]
+        if r["last_at"] and (s["last_at"] is None or r["last_at"] > s["last_at"]):
+            s["last_at"] = r["last_at"]
+
+    # Per series, the newest K records come from idx_generations_series_sort
+    # (series_id, GENERATION_SORT_AT, id): a few index steps per series
+    # instead of sorting every record of every series.
+    series_where = where.replace("series_id", "s.id")
+    newest_c = f"{_sort_at('c')} DESC, c.id DESC"
+
+    # Status strip: the newest STRIP_LEN finished tries, oldest first.
+    finished = ",".join(f"'{st}'" for st in _FINISHED)
+    for r in conn.execute(
+        f"""SELECT g.series_id, g.status FROM series s
+            JOIN generations g ON g.id IN (
+                SELECT c.id FROM generations c
+                WHERE c.series_id = s.id AND c.status IN ({finished})
+                ORDER BY {newest_c} LIMIT {STRIP_LEN})
+            WHERE {series_where}
+            ORDER BY g.series_id, {_SORT_G} ASC, g.id ASC""",
+        params,
+    ).fetchall():
+        out[r["series_id"]]["strip"].append(r["status"])
+
+    for r in conn.execute(
+        f"SELECT series_id, COUNT(*) c FROM drafts WHERE {where} GROUP BY series_id",
+        params,
+    ).fetchall():
+        out.setdefault(r["series_id"], _empty_stats())["drafts"] = r["c"]
 
     for r in conn.execute(
         f"SELECT series_id, COUNT(*) c FROM series_marks "
-        f"WHERE kind = 'pick' AND {mark_where} GROUP BY series_id",
-        mark_params,
+        f"WHERE kind = 'pick' AND {where} GROUP BY series_id",
+        params,
     ).fetchall():
         out.setdefault(r["series_id"], _empty_stats())["picks"] = r["c"]
-
-    marks: dict[int, dict[int, str]] = {}
-    for r in conn.execute(
-        f"SELECT series_id, image_id, kind FROM series_marks WHERE {mark_where}",
-        mark_params,
-    ).fetchall():
-        marks.setdefault(r["series_id"], {})[r["image_id"]] = r["kind"]
 
     # Cover fallback: explicit cover, else the latest pick, else the latest
     # successful output. Reject marks are never cover material. The rest of the
     # collage is the picks in series order, then newest successful outputs,
     # de-duplicated.
+    rejected = (
+        "EXISTS (SELECT 1 FROM series_marks rej WHERE rej.series_id = {sid} "
+        "AND rej.image_id = {img} AND rej.kind = 'reject')"
+    )
     for r in conn.execute(
-        """SELECT s.id AS sid, i.* FROM series s
-           JOIN images i ON i.id = s.best_image_id
-           WHERE s.best_image_id IS NOT NULL AND i.deleted_at IS NULL """
-        + series_where,
-        series_params,
-    ).fetchall():
-        sid = r["sid"]
-        if marks.get(sid, {}).get(r["id"]) == "reject":
-            continue
-        img = dict(r)
-        img.pop("sid")
-        out.setdefault(sid, _empty_stats())["cover"].append(storage.public_image(img))
-
-    picks: dict[int, list[tuple[dict, str]]] = {}
-    for r in conn.execute(
-        f"""SELECT sm.series_id AS sid, sm.image_id AS image_id,
-                   MIN(g.series_pos) AS series_pos, MIN(sm.created_at) AS marked_at, i.*
-            FROM series_marks sm
-            JOIN generations g ON g.series_id = sm.series_id
-                              AND g.output_image_id = sm.image_id
-                              AND g.status != 'note'
-            JOIN images i ON i.id = sm.image_id
-            WHERE sm.kind = 'pick' AND i.deleted_at IS NULL AND {pick_where}
-            GROUP BY sm.series_id, sm.image_id
-            ORDER BY sm.series_id, series_pos, sm.image_id""",
-        mark_params,
+        f"""SELECT s.id AS sid, i.* FROM series s
+            JOIN images i ON i.id = s.best_image_id
+            WHERE s.best_image_id IS NOT NULL AND i.deleted_at IS NULL
+              AND NOT {rejected.format(sid='s.id', img='i.id')}
+              AND {series_where}""",
+        params,
     ).fetchall():
         img = dict(r)
         sid = img.pop("sid")
-        img.pop("image_id")
-        img.pop("series_pos")
+        out.setdefault(sid, _empty_stats())["cover"].append(storage.public_image(img))
+
+    # Picks: only the first COVER_LEN in series order and the latest-marked
+    # one can reach the collage (the cover holds at most one image before the
+    # picks are added, so at most one of the first COVER_LEN is a repeat).
+    # CROSS JOIN keeps SQLite starting from the marks, not every live image.
+    picks: dict[int, list[tuple[dict, str]]] = {}
+    for r in conn.execute(
+        f"""SELECT p.sid, p.marked_at, i.* FROM (
+                SELECT sid, image_id, series_pos, marked_at,
+                       ROW_NUMBER() OVER (PARTITION BY sid
+                           ORDER BY series_pos, image_id) AS in_order,
+                       ROW_NUMBER() OVER (PARTITION BY sid
+                           ORDER BY COALESCE(marked_at, '') DESC, image_id DESC) AS newest
+                FROM (
+                    SELECT sm.series_id AS sid, sm.image_id AS image_id,
+                           MIN(g.series_pos) AS series_pos, MIN(sm.created_at) AS marked_at
+                    FROM series_marks sm
+                    CROSS JOIN images i ON i.id = sm.image_id
+                    CROSS JOIN generations g ON g.series_id = sm.series_id
+                                            AND g.output_image_id = sm.image_id
+                                            AND g.status != 'note'
+                    WHERE sm.kind = 'pick' AND i.deleted_at IS NULL AND sm.{where}
+                    GROUP BY sm.series_id, sm.image_id)) p
+            JOIN images i ON i.id = p.image_id
+            WHERE p.in_order <= {COVER_LEN} OR p.newest = 1
+            ORDER BY p.sid, p.series_pos, p.image_id""",
+        params,
+    ).fetchall():
+        img = dict(r)
+        sid = img.pop("sid")
         marked_at = img.pop("marked_at")
         picks.setdefault(sid, []).append((storage.public_image(img), marked_at or ""))
 
@@ -242,21 +263,34 @@ def _stats(conn, ids: list[int] | None = None) -> dict[int, dict]:
             if len(s["cover"]) < COVER_LEN and all(c["id"] != img["id"] for c in s["cover"]):
                 s["cover"].append(img)
 
+    # Newest successful outputs: each image once (at its newest record),
+    # rejects left out; the first COVER_LEN per series are enough, since the
+    # cover already holds at most COVER_LEN images they could repeat.
+    newer_d = (
+        f"({_sort_at('d')} > {_sort_at('c')} "
+        f"OR ({_sort_at('d')} = {_sort_at('c')} AND d.id > c.id))"
+    )
     for r in conn.execute(
-        f"""SELECT g.series_id AS sid, i.* FROM generations g
+        f"""SELECT s.id AS sid, i.* FROM series s
+            JOIN generations g ON g.id IN (
+                SELECT c.id FROM generations c
+                JOIN images ci ON ci.id = c.output_image_id
+                WHERE c.series_id = s.id AND c.status = 'success' AND ci.deleted_at IS NULL
+                  AND NOT {rejected.format(sid='c.series_id', img='c.output_image_id')}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM generations d
+                      WHERE d.series_id = c.series_id AND d.output_image_id = c.output_image_id
+                        AND d.status = 'success' AND {newer_d})
+                ORDER BY {newest_c} LIMIT {COVER_LEN})
             JOIN images i ON i.id = g.output_image_id
-            WHERE g.{where} AND g.status = 'success' AND i.deleted_at IS NULL
-            ORDER BY {_SORT_G} DESC, g.id DESC""",
+            WHERE {series_where}
+            ORDER BY s.id, {_SORT_G} DESC, g.id DESC""",
         params,
     ).fetchall():
-        s = out.setdefault(r["sid"], _empty_stats())
-        if len(s["cover"]) >= COVER_LEN:
-            continue
         img = dict(r)
-        img.pop("sid")
-        if marks.get(r["sid"], {}).get(img["id"]) == "reject":
-            continue
-        if any(c["id"] == img["id"] for c in s["cover"]):
+        sid = img.pop("sid")
+        s = out.setdefault(sid, _empty_stats())
+        if len(s["cover"]) >= COVER_LEN or any(c["id"] == img["id"] for c in s["cover"]):
             continue
         s["cover"].append(storage.public_image(img))
     return out
@@ -673,10 +707,31 @@ def _assign(conn, series_id: int | None, generation_ids: list[int], draft_ids: l
                     AND series_id IS NOT NULL AND series_id != ?""",
                 (*gen_ids, series_id),
             ).fetchone()["c"]
-        conn.execute(
-            f"UPDATE generations SET series_id = ? WHERE id IN ({ph}) AND status != 'note'",
-            (series_id, *gen_ids),
-        )
+        if series_id is None:
+            conn.execute(
+                f"UPDATE generations SET series_id = NULL WHERE id IN ({ph}) AND status != 'note'",
+                gen_ids,
+            )
+        else:
+            # Same positions the placement trigger would give row by row (in
+            # id order, as SQLite walks `id IN (...)`), in one pass; written
+            # with series_id so the trigger leaves them alone. Clearing the
+            # old position first keeps "a new position" unambiguous.
+            movers = [
+                r["id"]
+                for r in conn.execute(
+                    f"""SELECT id FROM generations WHERE id IN ({ph})
+                        AND status != 'note' AND series_id IS NOT ? ORDER BY id""",
+                    (*gen_ids, series_id),
+                ).fetchall()
+            ]
+            positions = series_order.time_positions(conn, series_id, movers)
+            mph = ",".join("?" * len(movers))
+            conn.execute(f"UPDATE generations SET series_pos = NULL WHERE id IN ({mph})", movers)
+            conn.executemany(
+                "UPDATE generations SET series_id = ?, series_pos = ? WHERE id = ?",
+                [(series_id, positions[gid], gid) for gid in movers],
+            )
         series_marks.cleanup_detached_outputs(conn, old_outputs)
     if d_ids:
         ph = ",".join("?" * len(d_ids))
@@ -887,12 +942,12 @@ def reorder_restore(series_id: int, body: SeriesRestore):
             gid for gid in series_order.time_ids(conn, series_id, notes=True)
             if gid not in listed_set
         ]
-        if rest:
-            ph = ",".join("?" * len(rest))
-            conn.execute(f"UPDATE generations SET series_pos = NULL WHERE id IN ({ph})", rest)
         series_order.write_order(conn, listed)
-        for gid in rest:
-            series_order.place_by_time(conn, gid)
+        positions = series_order.time_positions(conn, series_id, rest)
+        conn.executemany(
+            "UPDATE generations SET series_pos = ? WHERE id = ?",
+            [(positions[gid], gid) for gid in rest],
+        )
         series_order.renumber_if_tight(conn, series_id)
         return _order_result(conn, series_id, before)
 
