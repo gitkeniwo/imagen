@@ -72,9 +72,9 @@ export interface Prefill {
 // Concurrency is user-adjustable (see CONCURRENCY_KEY). Default 1 = serial:
 // preview models like Nano Banana Pro have very low quota, and several requests
 // in flight mutually starve the quota bucket → all get 429 → all stall. Serial
-// lets a single request land within quota. The cap also keeps us well under the
-// browser's ~6 HTTP/1.1 connections-per-host limit (each /api/generate is
-// long-lived: server-side retry/backoff can hold it open for minutes).
+// lets a single request land within quota. Running tasks hold no connection
+// each (api.generate submits detached and shares one wait long-poll), so the
+// cap is about quota, not the browser's ~6 connections per origin.
 const CONCURRENCY_KEY = "imagen-max-concurrency";
 const DEFAULT_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 5;
@@ -546,34 +546,26 @@ export default function App() {
     localStorage.setItem(UNDO_SECONDS_KEY, String(undoSeconds));
   }, [undoSeconds]);
 
-  // Poll live backend phase (sent / retrying) for in-flight tasks — including
-  // "cancelling", whose request is still open. Keyed by the set of ids so the
-  // interval is stable across phase updates.
-  const runningKey = queue
-    .filter((t) => t.status === "running" || t.status === "cancelling")
-    .map((t) => t.id)
-    .sort()
-    .join(",");
-  useEffect(() => {
-    if (!runningKey) return;
-    const ids = runningKey.split(",");
-    const poll = async () => {
-      const got = await Promise.all(
-        ids.map(async (id) => [id, await api.getProgress(id)] as const),
-      );
-      setQueue((q) =>
-        q.map((t) => {
-          const hit = got.find(([id]) => id === t.id);
-          return hit && (t.status === "running" || t.status === "cancelling")
-            ? { ...t, phase: hit[1] }
-            : t;
-        }),
-      );
-    };
-    const id = setInterval(poll, 3000);
-    poll();
-    return () => clearInterval(id);
-  }, [runningKey]);
+  // Live backend phase (sent / retrying) for in-flight tasks — including
+  // "cancelling", whose generation is still running. It arrives with the
+  // shared /api/generate/wait long-poll (see api.generate), not a poll per task.
+  useEffect(
+    () =>
+      api.onGenerateProgress((progress) => {
+        setQueue((q) => {
+          let changed = false;
+          const next = q.map((t) => {
+            const phase = progress[t.id];
+            if (!phase || (t.status !== "running" && t.status !== "cancelling")) return t;
+            if (JSON.stringify(phase) === JSON.stringify(t.phase)) return t;
+            changed = true;
+            return { ...t, phase };
+          });
+          return changed ? next : q;
+        });
+      }),
+    [],
+  );
 
   // Wake the processor exactly when the earliest undo-send countdown elapses
   // (a one-shot timeout — not a 250ms tick, which would re-render the whole
@@ -1079,7 +1071,7 @@ export default function App() {
                 compact
                 refreshKey={completedRefreshKey}
                 onOpenViewer={openViewer}
-                live={runningKey !== ""}
+                live={runningCount > 0}
               />
             ) : sidebarPanel === "favorites" ? (
               <Favorites
@@ -1302,7 +1294,7 @@ export default function App() {
                     phone
                     refreshKey={completedRefreshKey}
                     onOpenViewer={openViewer}
-                    live={runningKey !== ""}
+                    live={runningCount > 0}
                   />
                 </div>
               </section>
@@ -1466,7 +1458,7 @@ export default function App() {
           draftRefreshKey={draftVersion}
           onQueueDraft={enqueue}
           onUnqueueTask={removeTask}
-          historyLive={runningKey !== ""}
+          historyLive={runningCount > 0}
         />
       )}
 
