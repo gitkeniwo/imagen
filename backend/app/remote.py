@@ -615,7 +615,7 @@ def network_info() -> dict:
     info = {
         "addresses": _addresses(),
         "local_name": f"{local}.local" if local else None,
-        "host_name": _scutil("ComputerName") or local or "Mac",
+        "host_name": _mac_host_name(),
     }
     _net_cache = (now, info)
     return info
@@ -625,7 +625,23 @@ def host_name() -> str:
     if is_server_auth():
         # networksetup/scutil don't exist in a Linux container.
         return os.environ.get("IMAGEN_HOST_NAME") or "Imagen"
-    return network_info()["host_name"]
+    return _mac_host_name()
+
+
+_host_cache: tuple[float, str] | None = None
+# ComputerName/LocalHostName almost never change, but every miss forks scutil
+# twice and /api/session asks for it on each LAN client connect.
+_HOST_TTL_S = 300.0
+
+
+def _mac_host_name() -> str:
+    global _host_cache
+    now = time.monotonic()
+    if _host_cache and now - _host_cache[0] < _HOST_TTL_S:
+        return _host_cache[1]
+    name = _scutil("ComputerName") or _scutil("LocalHostName") or "Mac"
+    _host_cache = (now, name)
+    return name
 
 
 _fw_cache: tuple[float, str] | None = None
@@ -659,9 +675,10 @@ def _firewall_state_uncached() -> str:
 
 def clear_caches() -> None:
     """Re-read the slow, externally changing checks (network + firewall)."""
-    global _fw_cache, _net_cache
+    global _fw_cache, _net_cache, _host_cache
     _fw_cache = None
     _net_cache = None
+    _host_cache = None
     bump_revision()
 
 
@@ -862,8 +879,14 @@ async def _keep_awake_loop() -> None:
 
 def status() -> dict:
     cfg = config()
-    net = network_info()
-    fw = firewall_state()
+    # Network/firewall probes fork several processes and only matter while
+    # remote access is on (the UI shows them only then), so skip them when off.
+    if cfg["enabled"]:
+        net = network_info()
+        fw = firewall_state()
+    else:
+        net = {"addresses": [], "local_name": None, "host_name": _mac_host_name()}
+        fw = "unknown"
     now = time.time()
     devices = []
     with _lock:
