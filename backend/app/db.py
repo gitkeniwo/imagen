@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from .schema_version import SCHEMA_VERSION
+
 # data/ lives at backend/data; override with IMAGEN_DATA_DIR for isolated runs
 # (e.g. tests/verification) so real data is never touched.
 DATA_DIR = Path(
@@ -282,6 +284,17 @@ WHEN NEW.series_id IS NOT NULL
     AND (SELECT kind FROM series WHERE id = NEW.series_id) IS NOT 'series'
 BEGIN SELECT RAISE(ABORT, 'series_id must point at a series'); END;
 CREATE INDEX IF NOT EXISTS idx_generations_series_pos ON generations(series_id, series_pos);
+-- Partial indexes for the repair steps _migrate runs on every start, so that
+-- on an up-to-date library they read a handful of index entries instead of
+-- scanning every generation. Each WHERE must stay textually identical to the
+-- query in _migrate, or SQLite will not use the index. They are nearly always
+-- empty: only interrupted requests, legacy notes and odd timestamps land here.
+CREATE INDEX IF NOT EXISTS idx_generations_running
+    ON generations(id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_generations_legacy_note
+    ON generations(id) WHERE status = 'note';
+CREATE INDEX IF NOT EXISTS idx_generations_odd_created_at
+    ON generations(created_at) WHERE created_at NOT GLOB '{_CANONICAL_TS_GLOB}';
 """ + SERIES_POS_TRIGGERS
 
 
@@ -309,6 +322,12 @@ def init_storage() -> None:
         conn.executescript(SCHEMA)
         _migrate(conn)
         conn.executescript(INDEXES)
+        # Only after every step above succeeded: app.library reads this to
+        # tell a library that still needs migrating (back up first, before
+        # this runs) from one that does not (back up in the background).
+        # Never lowered, so a newer build's stamp survives an older build.
+        if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
 
 
 def _migrate(conn) -> None:
@@ -387,10 +406,12 @@ def _migrate(conn) -> None:
     # History sorts by created_at as text. Older rows may lack microseconds
     # ("…:00+00:00"), use "Z", or carry a non-UTC offset from a manual entry;
     # rewrite those to the canonical form. Unparsable values are left alone.
+    # The pattern is inlined (not bound) so idx_generations_odd_created_at
+    # applies; this runs on every start because an older build sharing the
+    # library (Docker) can still write such rows.
     odd = conn.execute(
         "SELECT id, created_at FROM generations "
-        "WHERE created_at IS NOT NULL AND created_at NOT GLOB ?",
-        (_CANONICAL_TS_GLOB,),
+        f"WHERE created_at IS NOT NULL AND created_at NOT GLOB '{_CANONICAL_TS_GLOB}'"
     ).fetchall()
     for row in odd:
         try:
@@ -404,6 +425,7 @@ def _migrate(conn) -> None:
 
     # A process restart necessarily interrupts every in-flight request. Keep
     # its prompt/history record, but do not leave a permanent "waiting" card.
+    # Uses idx_generations_running.
     conn.execute(
         """UPDATE generations
            SET status = 'error',
@@ -415,6 +437,7 @@ def _migrate(conn) -> None:
     # Notes used to be represented as generation rows. Copy them into the
     # dedicated draft domain without deleting or modifying the originals. The
     # unique legacy_generation_id makes this migration safe to run repeatedly.
+    # Uses idx_generations_legacy_note.
     notes = conn.execute(
         "SELECT * FROM generations WHERE status = 'note' ORDER BY id"
     ).fetchall()
