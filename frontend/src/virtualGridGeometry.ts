@@ -110,3 +110,34 @@ export function firstVisibleRowAtY(
   }
   return best;
 }
+
+export interface VisibleRows {
+  first: number;
+  last: number;
+  // The first row is (partly) visible: nothing of the grid is scrolled away
+  // except, at most, part of row 0.
+  atTop: boolean;
+}
+
+/**
+ * Rows on screen for a scroll position. Everything the grid renders is a
+ * function of this and the geometry, so two positions with equal results
+ * render the same thing and need no re-render.
+ */
+export function visibleRows(
+  geometry: VirtualGridGeometry,
+  viewTop: number,
+  viewport: number,
+): VisibleRows {
+  if (geometry.rowHeight <= 0) return { first: 0, last: 0, atTop: viewTop < 0 };
+  const first = firstVisibleRowAtY(geometry, Math.max(0, viewTop));
+  return {
+    first,
+    last: Math.max(first, rowAtY(geometry, viewTop + viewport - 1)),
+    atTop: viewTop < geometry.rowHeight,
+  };
+}
+
+export function sameVisibleRows(a: VisibleRows, b: VisibleRows): boolean {
+  return a.first === b.first && a.last === b.last && a.atTop === b.atTop;
+}
