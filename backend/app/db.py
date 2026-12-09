@@ -306,6 +306,12 @@ WHEN NEW.series_id IS NOT NULL
     AND (SELECT kind FROM series WHERE id = NEW.series_id) IS NOT 'series'
 BEGIN SELECT RAISE(ABORT, 'series_id must point at a series'); END;
 CREATE INDEX IF NOT EXISTS idx_generations_series_pos ON generations(series_id, series_pos);
+-- Newest records of each series in History order (series list strip/cover).
+CREATE INDEX IF NOT EXISTS idx_generations_series_sort
+    ON generations(series_id, {GENERATION_SORT_AT}, id);
+-- "Does this series still output that image" (marks, cover candidates).
+CREATE INDEX IF NOT EXISTS idx_generations_series_output
+    ON generations(series_id, output_image_id);
 """ + SERIES_POS_TRIGGERS
 
 
