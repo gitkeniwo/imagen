@@ -673,10 +673,31 @@ def _assign(conn, series_id: int | None, generation_ids: list[int], draft_ids: l
                     AND series_id IS NOT NULL AND series_id != ?""",
                 (*gen_ids, series_id),
             ).fetchone()["c"]
-        conn.execute(
-            f"UPDATE generations SET series_id = ? WHERE id IN ({ph}) AND status != 'note'",
-            (series_id, *gen_ids),
-        )
+        if series_id is None:
+            conn.execute(
+                f"UPDATE generations SET series_id = NULL WHERE id IN ({ph}) AND status != 'note'",
+                gen_ids,
+            )
+        else:
+            # Same positions the placement trigger would give row by row (in
+            # id order, as SQLite walks `id IN (...)`), in one pass; written
+            # with series_id so the trigger leaves them alone. Clearing the
+            # old position first keeps "a new position" unambiguous.
+            movers = [
+                r["id"]
+                for r in conn.execute(
+                    f"""SELECT id FROM generations WHERE id IN ({ph})
+                        AND status != 'note' AND series_id IS NOT ? ORDER BY id""",
+                    (*gen_ids, series_id),
+                ).fetchall()
+            ]
+            positions = series_order.time_positions(conn, series_id, movers)
+            mph = ",".join("?" * len(movers))
+            conn.execute(f"UPDATE generations SET series_pos = NULL WHERE id IN ({mph})", movers)
+            conn.executemany(
+                "UPDATE generations SET series_id = ?, series_pos = ? WHERE id = ?",
+                [(series_id, positions[gid], gid) for gid in movers],
+            )
         series_marks.cleanup_detached_outputs(conn, old_outputs)
     if d_ids:
         ph = ",".join("?" * len(d_ids))
@@ -887,12 +908,12 @@ def reorder_restore(series_id: int, body: SeriesRestore):
             gid for gid in series_order.time_ids(conn, series_id, notes=True)
             if gid not in listed_set
         ]
-        if rest:
-            ph = ",".join("?" * len(rest))
-            conn.execute(f"UPDATE generations SET series_pos = NULL WHERE id IN ({ph})", rest)
         series_order.write_order(conn, listed)
-        for gid in rest:
-            series_order.place_by_time(conn, gid)
+        positions = series_order.time_positions(conn, series_id, rest)
+        conn.executemany(
+            "UPDATE generations SET series_pos = ? WHERE id = ?",
+            [(positions[gid], gid) for gid in rest],
+        )
         series_order.renumber_if_tight(conn, series_id)
         return _order_result(conn, series_id, before)
 
