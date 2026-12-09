@@ -953,7 +953,7 @@ export default function Library({
       tiles.push(
         img ? (
           <LibraryTile
-            key={i}
+            key={img.id}
             img={img}
             index={i}
             actions={tileActions}
@@ -967,7 +967,7 @@ export default function Library({
             series={tileSeries(img.id)}
           />
         ) : (
-          <div key={i} className="lib-skeleton" aria-hidden="true" />
+          <div key={`skeleton-${i}`} className="lib-skeleton" aria-hidden="true" />
         ),
       );
     }
