@@ -104,6 +104,8 @@ export default function Library({
   ) => void;
   compact?: boolean;
   refreshKey?: number;
+  // Tells the app the library changed. The app then bumps `refreshKey` of
+  // every list, this one included.
   onChanged?: () => void;
   // Phone layout: full-width island with its own title row and floating
   // selection capsule. Reuses the same data and card logic as desktop.
@@ -249,6 +251,11 @@ export default function Library({
     setTagFilter(null);
   };
 
+  // A change other panels must see. `onChanged` comes back as a new
+  // `refreshKey`, so it refreshes this list too: calling `refresh()` as well
+  // would load it twice. Without `onChanged` (the picker) refresh here.
+  const changed = () => (onChanged ? onChanged() : void refresh());
+
   const toggleStar = async (img: ImageRow) => {
     try {
       await api.patchImage(img.id, { starred: !img.starred });
@@ -279,8 +286,7 @@ export default function Library({
     if (!ok) return;
     try {
       await api.deleteImage(img.id);
-      refresh();
-      onChanged?.();
+      changed();
     } catch (e) {
       toast(t("op_failed", { msg: (e as Error).message }));
     }
@@ -617,12 +623,10 @@ export default function Library({
       const failed = results.find((result) => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
       setSelected(new Set());
-      refresh();
-      onChanged?.();
+      changed();
     } catch (e) {
       toast(t("op_failed", { msg: (e as Error).message }));
-      refresh();
-      onChanged?.();
+      changed();
     }
   };
 
@@ -953,7 +957,7 @@ export default function Library({
       tiles.push(
         img ? (
           <LibraryTile
-            key={i}
+            key={img.id}
             img={img}
             index={i}
             actions={tileActions}
@@ -967,7 +971,7 @@ export default function Library({
             series={tileSeries(img.id)}
           />
         ) : (
-          <div key={i} className="lib-skeleton" aria-hidden="true" />
+          <div key={`skeleton-${i}`} className="lib-skeleton" aria-hidden="true" />
         ),
       );
     }
