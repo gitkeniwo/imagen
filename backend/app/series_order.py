@@ -9,13 +9,14 @@ form one version. Only neighbors merge, so A A B A is three versions.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 
 from . import db
-from .db import GENERATION_SORT_AT, SERIES_POS_EPSILON, SERIES_POS_STEP, place_by_time_sql
+from .db import GENERATION_SORT_AT, SERIES_POS_EPSILON, SERIES_POS_STEP
 
 ORDER_SQL = "series_pos ASC, id ASC"
 TIME_SQL = f"{GENERATION_SORT_AT} ASC, id ASC"
@@ -104,13 +105,81 @@ def renumber_if_tight(conn, series_id: int) -> bool:
     return True
 
 
-_PLACE_SQL = place_by_time_sql("?")
+def time_positions(conn, series_id: int, ids: list[int]) -> dict[int, float]:
+    """Positions ``db.place_by_time_sql`` (the triggers) would give ``ids``,
+    placed one after another in this order into ``series_id`` (§3 rule 1),
+    computed in one pass.
 
+    Bulk filing would otherwise run the trigger's scan of the series once per
+    row (O(rows × series)). The rows must not be placed yet: either outside
+    the series or in it with a NULL position. Rows of the series that have a
+    position and are not in ``ids`` are the fixed neighbors; nothing is
+    written. Same arithmetic as ``db.place_by_time_sql``.
+    """
+    if not ids:
+        return {}
+    batch = set(ids)
+    ph = ",".join("?" * len(batch))
+    keys = {
+        r["id"]: (r["k"], r["id"])
+        for r in conn.execute(
+            f"SELECT id, {GENERATION_SORT_AT} AS k FROM generations WHERE id IN ({ph})",
+            list(batch),
+        ).fetchall()
+    }
+    placed = [
+        ((r["k"], r["id"]), r["series_pos"])
+        for r in conn.execute(
+            f"SELECT id, {GENERATION_SORT_AT} AS k, series_pos FROM generations "
+            "WHERE series_id = ? AND series_pos IS NOT NULL",
+            (series_id,),
+        ).fetchall()
+        if r["id"] not in batch
+    ]
+    # Rank every (sort key, id) so "the furthest-placed older record" is a
+    # prefix maximum over ranks (Fenwick tree; a rank's value is set once).
+    rank = {k: i + 1 for i, k in enumerate(sorted([*keys.values(), *(k for k, _ in placed)]))}
+    size = len(rank)
+    tree: list[float | None] = [None] * (size + 1)
 
-def place_by_time(conn, generation_id: int) -> None:
-    """Place one record of its series by the time rule (§3 rule 1); it must
-    have no position yet. The same SQL the triggers run."""
-    conn.execute(_PLACE_SQL, (generation_id,))
+    def put(i: int, pos: float) -> None:
+        while i <= size:
+            if tree[i] is None or pos > tree[i]:
+                tree[i] = pos
+            i += i & -i
+
+    def older_than(i: int) -> float | None:
+        best = None
+        i -= 1
+        while i > 0:
+            if tree[i] is not None and (best is None or tree[i] > best):
+                best = tree[i]
+            i -= i & -i
+        return best
+
+    positions = sorted(pos for _, pos in placed)
+    for key, pos in placed:
+        put(rank[key], pos)
+    out: dict[int, float] = {}
+    for gid in ids:
+        if gid not in keys or gid in out:
+            continue
+        r = rank[keys[gid]]
+        o = older_than(r)
+        at = bisect.bisect_right(positions, o if o is not None else -1e300)
+        x = positions[at] if at < len(positions) else None
+        if o is not None and x is not None:
+            pos = (o + x) / 2.0
+        elif o is not None:
+            pos = o + SERIES_POS_STEP
+        elif x is not None:
+            pos = x - SERIES_POS_STEP
+        else:
+            pos = SERIES_POS_STEP
+        out[gid] = pos
+        positions.insert(at, pos)
+        put(r, pos)
+    return out
 
 
 def write_order(conn, ids: list[int]) -> None:

@@ -182,24 +182,36 @@ def place_by_time_sql(target: str) -> str:
     are ignored, so a batch can be placed one row at a time. Shared by the
     triggers below and by the migration, so every writer — assign, import,
     manual create, record edit — follows the same rule.
+    ``series_order.time_positions`` is the same rule for a whole batch at once
+    (bulk assign / restore); keep the two in step.
+
+    The value is computed in nested derived tables so that ``older`` (a scan
+    of the series) runs once per row instead of being inlined into every
+    COALESCE branch and into ``nxt``. The ``LIMIT 1`` on those tables is
+    load-bearing: it stops SQLite's query flattener from substituting the
+    subqueries back into each reference.
     """
-    me, p, n = "generations", "p", "n"
+    p, n, step = "p", "n", SERIES_POS_STEP
+    me = (
+        f"SELECT me.id AS mid, me.series_id AS sid, {_sort_at('me')} AS mk "
+        f"FROM generations me WHERE me.id = generations.id LIMIT 1"
+    )
     older = (
         f"SELECT MAX({p}.series_pos) FROM generations {p} "
-        f"WHERE {p}.series_id = {me}.series_id AND {p}.id != {me}.id "
+        f"WHERE {p}.series_id = sid AND {p}.id != mid "
         f"AND {p}.series_pos IS NOT NULL "
-        f"AND ({_sort_at(p)} < {_sort_at(me)} "
-        f"OR ({_sort_at(p)} = {_sort_at(me)} AND {p}.id < {me}.id))"
+        f"AND ({_sort_at(p)} < mk OR ({_sort_at(p)} = mk AND {p}.id < mid))"
     )
     nxt = (
         f"SELECT MIN({n}.series_pos) FROM generations {n} "
-        f"WHERE {n}.series_id = {me}.series_id AND {n}.id != {me}.id "
-        f"AND {n}.series_pos > COALESCE(({older}), -1e300)"
+        f"WHERE {n}.series_id = sid AND {n}.id != mid "
+        f"AND {n}.series_pos > COALESCE(o, -1e300)"
     )
-    step = SERIES_POS_STEP
     return (
-        f"UPDATE generations SET series_pos = COALESCE("
-        f"(({older}) + ({nxt})) / 2.0, ({older}) + {step}, ({nxt}) - {step}, {step}) "
+        f"UPDATE generations SET series_pos = ("
+        f"SELECT COALESCE((o + x) / 2.0, o + {step}, x - {step}, {step}) FROM ("
+        f"SELECT o, ({nxt}) AS x FROM ("
+        f"SELECT mid, sid, ({older}) AS o FROM ({me}) LIMIT 1))) "
         f"WHERE id = {target} AND series_id IS NOT NULL"
     )
 
@@ -209,18 +221,30 @@ def place_by_time_sql(target: str) -> str:
 # /api/generate inserts with an explicit series_pos (max + STEP: new attempts
 # always go last), which the insert trigger leaves alone. Renumbering when
 # gaps get too small is done in Python (series_order.renumber_if_tight).
+# Bulk filing (series_order.time_positions) computes the same positions in one
+# pass and writes series_id together with a new, non-NULL series_pos; the
+# update trigger leaves such a row alone. Every other change of series_id —
+# alone, or with series_pos unchanged / NULL — is placed here as before.
+# The triggers are dropped and recreated on start so existing libraries pick
+# up changes to their SQL; one transaction, so no write slips in between.
 SERIES_POS_TRIGGERS = f"""
-CREATE TRIGGER IF NOT EXISTS trg_generations_series_pos_insert
+BEGIN;
+DROP TRIGGER IF EXISTS trg_generations_series_pos_insert;
+DROP TRIGGER IF EXISTS trg_generations_series_pos_update;
+CREATE TRIGGER trg_generations_series_pos_insert
 AFTER INSERT ON generations
 WHEN NEW.series_id IS NOT NULL AND NEW.series_pos IS NULL
 BEGIN {place_by_time_sql("NEW.id")}; END;
-CREATE TRIGGER IF NOT EXISTS trg_generations_series_pos_update
+CREATE TRIGGER trg_generations_series_pos_update
 AFTER UPDATE OF series_id ON generations
 WHEN NEW.series_id IS NOT OLD.series_id
+    AND NOT (NEW.series_id IS NOT NULL AND NEW.series_pos IS NOT NULL
+             AND NEW.series_pos IS NOT OLD.series_pos)
 BEGIN
     UPDATE generations SET series_pos = NULL WHERE id = NEW.id;
     {place_by_time_sql("NEW.id")};
 END;
+COMMIT;
 """
 
 
@@ -283,6 +307,12 @@ WHEN NEW.series_id IS NOT NULL
     AND (SELECT kind FROM series WHERE id = NEW.series_id) IS NOT 'series'
 BEGIN SELECT RAISE(ABORT, 'series_id must point at a series'); END;
 CREATE INDEX IF NOT EXISTS idx_generations_series_pos ON generations(series_id, series_pos);
+-- Newest records of each series in History order (series list strip/cover).
+CREATE INDEX IF NOT EXISTS idx_generations_series_sort
+    ON generations(series_id, {GENERATION_SORT_AT}, id);
+-- "Does this series still output that image" (marks, cover candidates).
+CREATE INDEX IF NOT EXISTS idx_generations_series_output
+    ON generations(series_id, output_image_id);
 """ + SERIES_POS_TRIGGERS
 
 
