@@ -385,9 +385,16 @@ export default function SeriesDetail({
   // generations elsewhere leave it alone.
   const seriesVersion = store.versionOf(id);
   const firstVersion = useRef(seriesVersion);
+  // Set by `refreshAfterChange`, which already reloads this view: the bump
+  // its own `store.reload([id])` causes must not load it a second time.
+  const ownBump = useRef(false);
   useEffect(() => {
     if (seriesVersion === firstVersion.current) return;
     firstVersion.current = seriesVersion;
+    if (ownBump.current) {
+      ownBump.current = false;
+      return;
+    }
     void load(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seriesVersion]);
@@ -595,7 +602,10 @@ export default function SeriesDetail({
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  // Reload this view now and tell everyone showing this series (chips,
+  // cards, the list); the debounced store bump that follows skips this view.
   const refreshAfterChange = async () => {
+    ownBump.current = true;
     await Promise.all([load(true), store.reload([id])]);
   };
 
