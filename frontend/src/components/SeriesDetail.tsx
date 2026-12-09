@@ -1224,6 +1224,27 @@ export default function SeriesDetail({
 
 const PARAM_ORDER: ParamKey[] = ["provider", "model", "resolution", "aspect_ratio", "inputs"];
 
+function PromptDiff({ prev, next, compact }: { prev: string; next: string; compact: boolean }) {
+  const segs = useMemo(() => {
+    const d = diffWords(prev, next);
+    return compact ? compactEqual(d) : d;
+  }, [prev, next, compact]);
+  return (
+    <p className="series-prompt">
+      {segs.map((seg, i) => {
+        if (seg.kind === "equal") return <span key={i}>{seg.text}</span>;
+        const [body, tail] = splitTrailingSpace(seg.text);
+        return (
+          <span key={i}>
+            {seg.kind === "insert" ? <ins>{body}</ins> : <del>{body}</del>}
+            {tail}
+          </span>
+        );
+      })}
+    </p>
+  );
+}
+
 function TimelineRow({
   g,
   compact,
@@ -1331,18 +1352,7 @@ function TimelineRow({
     ) : showChanges && same ? (
       <p className="series-same">{t("series_same_prompt", { n: prev!.seq })}</p>
     ) : showChanges && prev ? (
-      <p className="series-prompt">
-        {(compact ? compactEqual(diffWords(prev.prompt, g.prompt)) : diffWords(prev.prompt, g.prompt)).map((seg, i) => {
-          if (seg.kind === "equal") return <span key={i}>{seg.text}</span>;
-          const [body, tail] = splitTrailingSpace(seg.text);
-          return (
-            <span key={i}>
-              {seg.kind === "insert" ? <ins>{body}</ins> : <del>{body}</del>}
-              {tail}
-            </span>
-          );
-        })}
-      </p>
+      <PromptDiff prev={prev.prompt} next={g.prompt} compact={compact} />
     ) : (
       <p className="series-prompt">{g.prompt || <span className="muted">{t("series_no_prompt")}</span>}</p>
     );
