@@ -196,8 +196,16 @@ def group_versions(rows: list[dict], inputs: dict[int, list[int]]) -> list[dict]
     caller's job, so ``base_version`` always refers to the full order.
     """
     versions: list[dict] = []
+    prev_raw = None
     for row in rows:
         ins = inputs.get(row["id"], [])
+        # Same raw configuration as the previous attempt means the same key;
+        # skips building the JSON key for most attempts.
+        raw = (row["prompt"], row["model"], row["resolution"], row["aspect_ratio"], ins)
+        if versions and raw == prev_raw:
+            versions[-1]["rows"].append(row)
+            continue
+        prev_raw = raw
         key = version_key(row["prompt"], row["model"], row["resolution"], row["aspect_ratio"], ins)
         if versions and versions[-1]["key"] == key:
             versions[-1]["rows"].append(row)
