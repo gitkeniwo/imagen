@@ -9,7 +9,7 @@ Results are normalized into GenResult:
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 # Preview IDs can remain in browser state and historical generations after a
 # model graduates. Normalize them at the API boundary so old clients keep
@@ -68,6 +68,9 @@ class ModelSpec:
         }
 
 
+ABORT_POLL_SECONDS = 0.5
+
+
 class Gate:
     """Process-wide pacing for outbound attempts to one provider.
 
@@ -81,13 +84,23 @@ class Gate:
         self._lock = asyncio.Lock()
         self._next_at = 0.0
 
-    async def wait_slot(self) -> None:
+    async def wait_slot(self, should_abort: Optional[Callable[[], bool]] = None) -> bool:
+        """Wait for the next attempt slot. Returns True when the slot is taken.
+
+        With `should_abort`, the wait sleeps in short slices and re-checks it,
+        returning False (slot NOT reserved) if it turns true, so a cancel that
+        lands during a retry backoff doesn't still send a billable request.
+        """
         async with self._lock:
-            now = time.monotonic()
-            wait = max(0.0, self._next_at - now)
-            if wait:
-                await asyncio.sleep(wait)
+            while True:
+                if should_abort and should_abort():
+                    return False
+                wait = self._next_at - time.monotonic()
+                if wait <= 0:
+                    break
+                await asyncio.sleep(min(wait, ABORT_POLL_SECONDS) if should_abort else wait)
             self._next_at = time.monotonic() + self.spacing
+            return True
 
     async def push_back(self, delay: float) -> None:
         async with self._lock:

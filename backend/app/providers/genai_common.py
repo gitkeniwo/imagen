@@ -269,7 +269,17 @@ async def run_with_retry(
                 raw_finish="ABORTED",
             )
         try:
-            await gate.wait_slot()
+            # The backoff sleep lives here, so a cancel during it must also stop
+            # us before the next (billable) call. Still never checked mid-attempt.
+            if not await gate.wait_slot(should_abort):
+                logger.info(
+                    "[%s] client cancelled during backoff, stopping (completed %d attempts)", tid, attempt
+                )
+                return GenResult(
+                    status="aborted",
+                    message="User cancelled (stopped further retries).",
+                    raw_finish="ABORTED",
+                )
             _emit({"phase": "sent", "attempt": attempt + 1})
             resp = await _await_with_heartbeat(call(), tid, attempt, model_label)
             result = parse_response(resp)
