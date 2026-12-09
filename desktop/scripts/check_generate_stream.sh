@@ -68,6 +68,7 @@ echo "==> fake backend (delay ${DELAY}s, port $PORT)"
     IMAGEN_LOG_DIR="$LOGS" \
     FAKE_DELAY_S="$DELAY" \
     FAKE_OUTCOME=success \
+    FAKE_WAIT_LEASE_S=3 \
     "$PYTHON" ../desktop/scripts/fake_backend.py
 ) >"$TMP/fake.log" 2>&1 &
 BACKEND_PID=$!
@@ -297,6 +298,108 @@ print(
     f"PASS early cancel: signal accepted before generate; "
     f"first check at {first['elapsed']:.3f}s, response after {elapsed:.3f}s"
 )
+
+# --- f. detached submit + shared wait --------------------------------------
+# The app submits with detach=true and collects every task through one
+# GET /api/generate/wait, so running tasks hold no connection each.
+def detached(cid: str | None) -> dict:
+    body = payload(cid or "")
+    if cid is None:
+        body.pop("clientTaskId")
+    return {**body, "detach": True}
+
+
+def wait_for(client: httpx.Client, cid: str, limit: float) -> tuple[dict, int, float]:
+    since, polls, longest = -1, 0, 0.0
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        started = time.monotonic()
+        r = client.get("/api/generate/wait", params={"ids": cid, "since": since})
+        longest = max(longest, time.monotonic() - started)
+        polls += 1
+        if r.status_code != 200:
+            fail(f"wait: HTTP {r.status_code} {r.text[:200]}")
+        body = r.json()
+        if cid in body["unknown"]:
+            fail(f"wait: {cid} unknown")
+        if cid in body["results"]:
+            return body["results"][cid], polls, longest
+        since = body["revision"]
+    fail(f"wait: no result for {cid} within {limit}s")
+
+
+httpx.post(f"{base}/__test/fake-reset", timeout=5)
+with httpx.Client(base_url=base, timeout=timeout) as client:
+    r = client.post("/api/generate", json=detached(None))
+    if r.status_code != 400:
+        fail(f"detach without clientTaskId: HTTP {r.status_code} {r.text[:200]}")
+
+    cid = f"stream-detach-{time.time_ns()}"
+    started = time.monotonic()
+    r = client.post("/api/generate", json=detached(cid))
+    submit_s = time.monotonic() - started
+    if r.status_code != 202 or r.json() != {"accepted": True, "clientTaskId": cid}:
+        fail(f"detach submit: HTTP {r.status_code} {r.text[:200]}")
+    if submit_s > 5:
+        fail(f"detach submit took {submit_s:.1f}s")
+    again = client.post("/api/generate", json=detached(cid))
+    if again.status_code != 409:
+        fail(f"detach duplicate while running: HTTP {again.status_code}")
+    result, polls, longest = wait_for(client, cid, delay + 60)
+    if result.get("status") != "success" or not result.get("outputImage"):
+        fail(f"detach result: {result}")
+    if longest > 25:
+        fail(f"detach: one wait took {longest:.1f}s (must stay under WebKit's 61 s)")
+    row = generation_for(client, cid)
+    if not row or row.get("status") != "success":
+        fail(f"detach row: {row}")
+    unknown = client.get("/api/generate/wait", params={"ids": "never-submitted"}).json()
+    if unknown["unknown"] != ["never-submitted"]:
+        fail(f"detach unknown id: {unknown}")
+print(
+    f"PASS detach: 202 in {submit_s:.3f}s, 409 on duplicate, result via {polls} "
+    f"wait(s) (longest {longest:.1f}s), row=success, unknown id reported"
+)
+
+cid = f"stream-detach-cancel-{time.time_ns()}"
+httpx.post(f"{base}/__test/fake-reset", timeout=5)
+with httpx.Client(base_url=base, timeout=timeout) as client:
+    if client.post("/api/generate", json=detached(cid)).status_code != 202:
+        fail("detach cancel: submit failed")
+    for _ in range(100):
+        progress = client.get("/api/generate/wait",
+                              params={"ids": cid, "timeout": 0}).json()["progress"]
+        if progress.get(cid, {}).get("phase") == "sent":
+            break
+        time.sleep(0.1)
+    else:
+        fail("detach cancel: progress never reported 'sent' through wait")
+    client.post(f"/api/generate/cancel/{cid}").raise_for_status()
+    result, _, _ = wait_for(client, cid, delay + 30)
+    row = generation_for(client, cid)
+if result.get("status") != "aborted" or not row or row.get("raw_finish") != "ABORTED":
+    fail(f"detach cancel: result={result.get('status')} row={row}")
+print("PASS detach cancel: progress via wait, result=aborted, row=aborted/ABORTED")
+
+# Nobody waits (tab closed): a loopback task stops retrying after the lease
+# (FAKE_WAIT_LEASE_S=3 here), like a disconnected stream.
+cid = f"stream-detach-lease-{time.time_ns()}"
+httpx.post(f"{base}/__test/fake-reset", timeout=5)
+with httpx.Client(base_url=base, timeout=timeout) as client:
+    if client.post("/api/generate", json=detached(cid)).status_code != 202:
+        fail("detach lease: submit failed")
+    deadline = time.monotonic() + delay + 30
+    row = None
+    while time.monotonic() < deadline:
+        row = generation_for(client, cid)
+        if row and row.get("status") != "running":
+            break
+        time.sleep(0.5)
+    state = client.get("/__test/fake-state", timeout=5).json()
+if delay > 3:
+    if not row or row.get("raw_finish") != "CLIENT_DISCONNECTED" or not state.get("abort_seen"):
+        fail(f"detach lease: row={row} abort_seen={state.get('abort_seen')}")
+    print("PASS detach lease: unwatched task -> error/CLIENT_DISCONNECTED, abort_seen=true")
 
 # --- e. no Vertex project -> plain 400 JSON -------------------------------
 with httpx.Client(base_url=base, timeout=10) as client:

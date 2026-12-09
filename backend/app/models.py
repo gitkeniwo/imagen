@@ -20,6 +20,10 @@ class GenerateRequest(BaseModel):
     markerColor: Optional[str] = None
     # Series (leaf) this attempt belongs to; a theme or unknown id is a 4xx.
     seriesId: Optional[int] = None
+    # Answer 202 right after validation instead of holding the request open;
+    # the result is collected through GET /api/generate/wait. Needs
+    # clientTaskId. See routes/generate.py (DETACHED).
+    detach: bool = False
 
 
 class ManualGenerationRequest(BaseModel):
