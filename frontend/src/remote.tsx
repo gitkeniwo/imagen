@@ -2,6 +2,7 @@ import {
   createContext,
   type ReactNode,
   useCallback,
+  useMemo,
   useContext,
   useEffect,
   useRef,
@@ -63,6 +64,9 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const [conn, setConn] = useState<"ok" | "lost">("ok");
   const [retryIn, setRetryIn] = useState(0);
+  // Mirrors `conn` so the 1s timer can read it without being re-created.
+  const connRef = useRef<"ok" | "lost">("ok");
+  connRef.current = conn;
   const nextAt = useRef(0);
   const probing = useRef(false);
   const libraryKey = useRef<string | null>(null);
@@ -109,6 +113,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       if (next.remote) acceptLibraryKey(next.library_key);
       setInfo(next);
       setConn("ok");
+      setRetryIn(0);
       nextAt.current = Date.now() + HEARTBEAT_MS;
     } catch (e) {
       // A 401 already redirected to /login; anything else is "can't reach".
@@ -126,7 +131,8 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     nextAt.current = Date.now() + HEARTBEAT_MS;
     const id = window.setInterval(() => {
       const left = Math.max(0, Math.ceil((nextAt.current - Date.now()) / 1000));
-      setRetryIn(left);
+      // The countdown is only shown while offline; don't re-render the app each second otherwise.
+      if (connRef.current === "lost") setRetryIn(left);
       if (left === 0) void probe();
     }, 1000);
     // Safari suspends timers in a backgrounded tab; check as soon as it's back.
@@ -153,21 +159,27 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  if (!loaded) return null;
   const role = info?.role ?? "owner";
-  const value: RemoteValue = remote
-    ? {
-        remote,
-        hostName: info?.host_name || "Mac",
-        device: info?.device ?? null,
-        role,
-        canManage: role !== "member",
-        conn,
-        retryIn,
-        retry,
-        signOut,
-        reportNetworkError,
-      }
-    : LOCAL;
+  const hostName = info?.host_name || "Mac";
+  const device = info?.device ?? null;
+  const value = useMemo<RemoteValue>(
+    () =>
+      remote
+        ? {
+            remote,
+            hostName,
+            device,
+            role,
+            canManage: role !== "member",
+            conn,
+            retryIn,
+            retry,
+            signOut,
+            reportNetworkError,
+          }
+        : LOCAL,
+    [remote, hostName, device, role, conn, retryIn, retry, signOut, reportNetworkError],
+  );
+  if (!loaded) return null;
   return <RemoteContext.Provider value={value}>{children}</RemoteContext.Provider>;
 }
