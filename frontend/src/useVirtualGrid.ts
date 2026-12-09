@@ -1,7 +1,6 @@
 import {
   type RefObject,
   useCallback,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -267,12 +266,6 @@ export function useVirtualGrid({
     };
   }, [measure, update, trackAnchor]);
 
-  // The stored position may be a few pixels old (see `update`); when the
-  // geometry changes, check that it still selects the rows on screen.
-  useLayoutEffect(() => {
-    measure();
-  }, [measure, cols, rowHeight, headerHeight, count, sectionRows]);
-
   useLayoutEffect(() => {
     const target = topInsetTarget?.current;
     if (!target) return;
@@ -361,8 +354,14 @@ export function useVirtualGrid({
   // worth of rows so the first paint has something to show.
   const measured = m.width > 0;
 
-  useEffect(() => {
-    if (!measured) measure();
+  // After every commit, before the browser gets control back. The page's
+  // own render can change what this grid depends on: the count or row height,
+  // or the sticky header above it (select mode adds a bar). The
+  // ResizeObservers only report a header change after that frame, so the DOM
+  // would briefly keep rows for the old viewport. `update` sets state only
+  // when the visible rows or the layout changed, so this rarely re-renders.
+  useLayoutEffect(() => {
+    update(!measured);
   });
 
   return {
