@@ -10,7 +10,11 @@ form one version. Only neighbors merge, so A A B A is three versions.
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 
+from . import db
 from .db import GENERATION_SORT_AT, SERIES_POS_EPSILON, SERIES_POS_STEP, place_by_time_sql
 
 ORDER_SQL = "series_pos ASC, id ASC"
@@ -80,7 +84,7 @@ def time_ids(conn, series_id: int, notes: bool = False) -> list[int]:
 
 def order_custom(conn, series_id: int) -> bool:
     """True when the series order differs from time order."""
-    return ordered_ids(conn, series_id) != time_ids(conn, series_id)
+    return series_info(conn, series_id).order_custom
 
 
 def renumber_if_tight(conn, series_id: int) -> bool:
@@ -196,8 +200,16 @@ def group_versions(rows: list[dict], inputs: dict[int, list[int]]) -> list[dict]
     caller's job, so ``base_version`` always refers to the full order.
     """
     versions: list[dict] = []
+    prev_raw = None
     for row in rows:
         ins = inputs.get(row["id"], [])
+        # Same raw configuration as the previous attempt means the same key;
+        # skips building the JSON key for most attempts.
+        raw = (row["prompt"], row["model"], row["resolution"], row["aspect_ratio"], ins)
+        if versions and raw == prev_raw:
+            versions[-1]["rows"].append(row)
+            continue
+        prev_raw = raw
         key = version_key(row["prompt"], row["model"], row["resolution"], row["aspect_ratio"], ins)
         if versions and versions[-1]["key"] == key:
             versions[-1]["rows"].append(row)
@@ -223,23 +235,111 @@ def version_numbers(conn, series_ids) -> dict[int, int]:
     versions endpoint, over the full series order."""
     out: dict[int, int] = {}
     for sid in {s for s in series_ids if s}:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                f"""SELECT id, prompt, model, aspect_ratio, resolution FROM generations
-                    WHERE series_id = ? AND status != 'note' ORDER BY {ORDER_SQL}""",
-                (sid,),
-            ).fetchall()
-        ]
-        inputs: dict[int, list[int]] = {}
-        for ir in conn.execute(
-            """SELECT gi.generation_id, gi.image_id FROM generation_inputs gi
-               JOIN generations g ON g.id = gi.generation_id
-               WHERE g.series_id = ? ORDER BY gi.generation_id, gi.position""",
-            (sid,),
-        ).fetchall():
-            inputs.setdefault(ir["generation_id"], []).append(ir["image_id"])
-        for v in group_versions(rows, inputs):
-            for r in v["rows"]:
-                out[r["id"]] = v["version"]
+        out.update(series_info(conn, sid).version)
     return out
+
+
+# --- derived-data cache ------------------------------------------------------
+#
+# The Library (image-series, every 120 images), History (series-position,
+# every 40 records) and the series detail page (/versions, /order) all need
+# the whole series in order, grouped into versions. That is two queries over
+# the full series plus Python grouping per series per request, so it is kept
+# per series here.
+#
+# Invalidation: entries are valid for one ``(DB_PATH, db.write_count)``.
+# ``db.get_conn`` bumps the counter after any connection that changed rows, so
+# every write through it, by any route, drops the whole cache; series are then
+# recomputed lazily on their next read. The stamp is read *before* querying, so
+# data that a concurrent write made stale is stored under the old stamp and
+# never served again. A connection that has itself changed rows (a write
+# handler reading its own uncommitted changes) bypasses the cache entirely.
+# Writes that do not go through ``get_conn`` (another process, a raw sqlite3
+# connection) are not seen until the next write through it.
+#
+# Cached objects are shared between threads: callers must not mutate them.
+
+
+@dataclass(frozen=True)
+class SeriesInfo:
+    # Non-note records in series order: every column /versions and /order
+    # return, plus ``seq`` (#N) and ``sort_at`` (History's sort key).
+    rows: list[dict]
+    inputs: dict[int, list[int]]  # generation_id -> input image ids, in order
+    versions: list[dict]  # group_versions(rows, inputs)
+    seq: dict[int, int]  # generation_id -> #N
+    version: dict[int, int]  # generation_id -> vK
+    order_custom: bool  # series order differs from time order
+
+
+_INFO_SQL = f"""
+    SELECT id, prompt, model, aspect_ratio, resolution, status, provider, source,
+           created_at, error_message, raw_finish, duration_ms, attempts,
+           marker_color, output_image_id, {GENERATION_SORT_AT} AS sort_at
+    FROM generations WHERE series_id = ? AND status != 'note'
+    ORDER BY {ORDER_SQL}"""
+
+# Upper bound on cached records (summed over series); least recently used
+# series are dropped first. Equal prompts are shared, so a record costs a few
+# hundred bytes beyond its error text.
+CACHE_MAX_ROWS = 100_000
+
+_cache_lock = threading.Lock()
+_cache: OrderedDict[int, SeriesInfo] = OrderedDict()
+_cache_stamp: tuple | None = None
+_cache_rows = 0
+
+
+def _load(conn, series_id: int) -> SeriesInfo:
+    rows: list[dict] = []
+    prompt = None
+    for i, r in enumerate(conn.execute(_INFO_SQL, (series_id,))):
+        row = dict(r)
+        if row["prompt"] == prompt:
+            row["prompt"] = prompt  # share the string across a version's attempts
+        prompt = row["prompt"]
+        row["seq"] = i + 1
+        rows.append(row)
+    inputs: dict[int, list[int]] = {}
+    for ir in conn.execute(
+        """SELECT gi.generation_id, gi.image_id FROM generation_inputs gi
+           JOIN generations g ON g.id = gi.generation_id
+           WHERE g.series_id = ? ORDER BY gi.generation_id, gi.position""",
+        (series_id,),
+    ):
+        inputs.setdefault(ir["generation_id"], []).append(ir["image_id"])
+    versions = group_versions(rows, inputs)
+    by_time = sorted(rows, key=lambda r: (r["sort_at"], r["id"]))
+    return SeriesInfo(
+        rows=rows,
+        inputs=inputs,
+        versions=versions,
+        seq={r["id"]: r["seq"] for r in rows},
+        version={r["id"]: v["version"] for v in versions for r in v["rows"]},
+        order_custom=[r["id"] for r in rows] != [r["id"] for r in by_time],
+    )
+
+
+def series_info(conn, series_id: int, cached: bool = True) -> SeriesInfo:
+    """Order and versions of one series, cached until the next write."""
+    global _cache_stamp, _cache_rows
+    if not cached or conn.total_changes:
+        return _load(conn, series_id)  # e.g. sees this connection's own writes
+    stamp = (str(db.DB_PATH), db.write_count)
+    with _cache_lock:
+        if stamp != _cache_stamp:
+            _cache.clear()
+            _cache_stamp, _cache_rows = stamp, 0
+        hit = _cache.get(series_id)
+        if hit is not None:
+            _cache.move_to_end(series_id)
+            return hit
+    info = _load(conn, series_id)
+    with _cache_lock:
+        if stamp == _cache_stamp and series_id not in _cache:
+            _cache[series_id] = info
+            _cache_rows += len(info.rows)
+            while _cache_rows > CACHE_MAX_ROWS and len(_cache) > 1:
+                _, old = _cache.popitem(last=False)
+                _cache_rows -= len(old.rows)
+    return info

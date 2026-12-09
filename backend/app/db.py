@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -499,6 +500,19 @@ def _backfill_series_pos(conn) -> None:
             conn.execute(place_by_time_sql("?"), (r["id"],))
 
 
+# Bumped after every connection that changed rows (committed or not: a
+# spurious bump is harmless). Read-side caches (series_order) key on it, so
+# any write invalidates them without the write handlers knowing.
+write_count = 0
+_write_count_lock = threading.Lock()
+
+
+def _bump_write_count() -> None:
+    global write_count
+    with _write_count_lock:
+        write_count += 1
+
+
 @contextlib.contextmanager
 def get_conn() -> Iterator[sqlite3.Connection]:
     """Connection with row access by name and FK enforcement.
@@ -524,4 +538,6 @@ def get_conn() -> Iterator[sqlite3.Connection]:
         conn.rollback()
         raise
     finally:
+        if conn.total_changes:
+            _bump_write_count()
         conn.close()

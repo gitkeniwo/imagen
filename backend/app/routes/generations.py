@@ -12,8 +12,12 @@ router = APIRouter(prefix="/api/generations", tags=["generations"])
 _STATUSES = {"success", "blocked", "error"}
 _SOURCES = {"vertex", "manual"}
 _MARKER_COLORS = {"red", "orange", "yellow", "green", "blue", "purple", "pink"}
+# The unary + keeps SQLite from driving this filter through
+# idx_generations_output_image_id (one probe per live image, then a sort of
+# every match); History reads newest first along idx_generations_sort instead
+# and stops after the page, checking each row against the live-image list.
 _LIVE_OUTPUT_CLAUSE = (
-    "output_image_id IN (SELECT id FROM images WHERE deleted_at IS NULL)"
+    "+output_image_id IN (SELECT id FROM images WHERE deleted_at IS NULL)"
 )
 # History filter by outcome. "error" also covers cancelled requests, which the
 # UI shows as failures too; "running" placeholders match no outcome filter.
@@ -354,55 +358,55 @@ def list_generations(
     output_where = _where_sql([*base_clauses, _LIVE_OUTPUT_CLAUSE])
     # The viewer navigates images, not generation records. Several records may
     # deliberately point at one output image (manual reuse or SHA-256 dedup),
-    # so rank each live output by the newest matching generation that uses it
-    # (newest in the same created_at/id order as the list itself).
-    output_ranked = f"""
-        SELECT output_image_id, representative_id, representative_at
-        FROM (
-            SELECT output_image_id, id AS representative_id,
-                   {_SORT_AT} AS representative_at,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY output_image_id ORDER BY {_ORDER}
-                   ) AS rn
-            FROM generations
-            {output_where}
-        ) candidates
-        WHERE rn = 1
-    """
-    output_positioned = f"""
-        SELECT output_image_id, representative_id,
-               ROW_NUMBER() OVER (
-                   ORDER BY representative_at DESC, representative_id DESC
-               ) - 1 AS output_index
-        FROM ({output_ranked}) ranked
-    """
+    # so each live output takes the place of the newest matching generation
+    # that uses it (newest in the same created_at/id order as the list).
+    # Walking the matching records in that order, an output's viewer index is
+    # the number of distinct outputs seen before its first record. Both modes
+    # below walk only as far as the page needs, newest first along
+    # idx_generations_sort, instead of ranking every output in the library.
     with get_conn() as conn:
         output_total = conn.execute(
-            f"SELECT COUNT(*) c FROM ({output_ranked}) ranked", params
+            f"SELECT COUNT(DISTINCT output_image_id) c FROM generations {output_where}",
+            params,
         ).fetchone()["c"]
         if unique_outputs:
-            base_positioned = f"""
-                SELECT id,
-                       ROW_NUMBER() OVER (ORDER BY {_ORDER}) - 1 AS generation_offset
-                FROM generations
-                {base_where}
-            """
-            rows = conn.execute(
-                f"""
-                WITH output_positioned AS ({output_positioned}),
-                     base_positioned AS ({base_positioned})
-                SELECT g.*, b.generation_offset, p.output_index
-                FROM output_positioned p
-                JOIN generations g ON g.id = p.representative_id
-                JOIN base_positioned b ON b.id = g.id
-                ORDER BY p.output_index
-                LIMIT ? OFFSET ?
-                """,
-                (*params, *params, limit, offset),
-            ).fetchall()
+            # One row per live output, at its newest record; generation_offset
+            # is that record's place among all records matching the filters.
+            walk = conn.execute(
+                f"SELECT id, output_image_id, {_LIVE_OUTPUT_CLAUSE} AS live "
+                f"FROM generations {base_where} ORDER BY {_ORDER}",
+                params,
+            )
+            seen: set[int] = set()
+            picked: list[tuple[int, int, int]] = []
+            for generation_offset, row in enumerate(walk):
+                if not row["live"] or row["output_image_id"] in seen:
+                    continue
+                seen.add(row["output_image_id"])
+                if len(seen) > offset:
+                    picked.append((row["id"], generation_offset, len(seen) - 1))
+                    if len(picked) == limit:
+                        break
+            walk.close()
+            by_id: dict[int, dict] = {}
+            if picked:
+                ph = ",".join("?" * len(picked))
+                by_id = {
+                    r["id"]: dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM generations WHERE id IN ({ph})",
+                        [gen_id for gen_id, _, _ in picked],
+                    ).fetchall()
+                }
+            rows = []
+            for gen_id, generation_offset, output_index in picked:
+                g = by_id[gen_id]
+                g["generation_offset"] = generation_offset
+                g["output_index"] = output_index
+                rows.append(g)
             total = output_total
             output_offset = offset
-            out = _hydrate(conn, [dict(g) for g in rows])
+            out = _hydrate(conn, rows)
         else:
             gens = conn.execute(
                 f"SELECT *, {_SORT_AT} AS sort_at FROM generations {where} "
@@ -413,39 +417,40 @@ def list_generations(
                 f"SELECT COUNT(*) c FROM generations {where}", params
             ).fetchone()["c"]
             output_offset = 0
+            output_indexes: dict[int, int] = {}
             if gens:
-                # Everything whose newest matching generation is above this
-                # grid page precedes its outputs in the viewer sequence.
-                output_offset = conn.execute(
-                    f"SELECT COUNT(*) c FROM ({output_ranked}) ranked "
-                    "WHERE representative_at > ? "
-                    "OR (representative_at = ? AND representative_id > ?)",
-                    (*params, gens[0]["sort_at"], gens[0]["sort_at"], gens[0]["id"]),
-                ).fetchone()["c"]
+                # output_offset counts the outputs used above this page (their
+                # newest record sorts before the page's first row). A live
+                # output on the page has its newest record no later than that
+                # row, so the walk can stop after the page's last row.
+                first = (gens[0]["sort_at"], gens[0]["id"])
+                last = (gens[-1]["sort_at"], gens[-1]["id"])
+                wanted = {g["output_image_id"] for g in gens if g["output_image_id"]}
+                walk = conn.execute(
+                    f"SELECT id, {_SORT_AT} AS sort_at, output_image_id "
+                    f"FROM generations {output_where} ORDER BY {_ORDER}",
+                    params,
+                )
+                seen = set()
+                above_page = None
+                for row in walk:
+                    key = (row["sort_at"], row["id"])
+                    if above_page is None and key <= first:
+                        above_page = len(seen)
+                    if key < last:
+                        break
+                    output_id = row["output_image_id"]
+                    if output_id not in seen:
+                        if output_id in wanted:
+                            output_indexes[output_id] = len(seen)
+                        seen.add(output_id)
+                walk.close()
+                output_offset = len(seen) if above_page is None else above_page
             out = _hydrate(conn, [
                 {k: g[k] for k in g.keys() if k != "sort_at"} for g in gens
             ])
             for i, g in enumerate(out):
                 g["generation_offset"] = offset + i
-            output_ids = sorted({
-                g["output_image_id"] for g in out if g["output_image_id"]
-            })
-            output_indexes: dict[int, int] = {}
-            if output_ids:
-                ph = ",".join("?" * len(output_ids))
-                output_indexes = {
-                    row["output_image_id"]: row["output_index"]
-                    for row in conn.execute(
-                        f"""
-                        WITH output_positioned AS ({output_positioned})
-                        SELECT output_image_id, output_index
-                        FROM output_positioned
-                        WHERE output_image_id IN ({ph})
-                        """,
-                        (*params, *output_ids),
-                    ).fetchall()
-                }
-            for g in out:
                 if g["output_image_id"]:
                     g["output_index"] = output_indexes.get(g["output_image_id"])
     return {
@@ -531,11 +536,10 @@ def list_generation_ids(
 # --- Series context (series-v2 B1a) -------------------------------------------
 # Read-only helpers for the series badge, info card and Viewer. Membership is
 # derived: an image belongs to every series whose records use it, as the output
-# or as an input. The record's position (#N) lives in one function so the
-# custom order (generations.series_pos, B2) lives in `_SERIES_ORDER`.
+# or as an input. A record's position (#N) and version (vK) come from
+# `series_order.series_info` (custom order, B2; cached until the next write).
 
 _MAX_CONTEXT_IDS = 500
-_SERIES_ORDER = "series_pos ASC, id ASC"
 
 
 def _parse_ids(raw: str) -> list[int]:
@@ -556,28 +560,25 @@ def _series_positions(conn, gen_ids: list[int]) -> dict[int, dict]:
         return {}
     ph = ",".join("?" * len(gen_ids))
     rows = conn.execute(
-        f"""WITH seqd AS (
-                SELECT id, series_id, output_image_id,
-                       ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY {_SERIES_ORDER}) AS seq,
-                       COUNT(*) OVER (PARTITION BY series_id) AS total
-                FROM generations
-                WHERE status != 'note' AND series_id IN (
-                    SELECT series_id FROM generations
-                    WHERE id IN ({ph}) AND series_id IS NOT NULL
-                )
-            )
-            SELECT * FROM seqd WHERE id IN ({ph})""",
-        (*gen_ids, *gen_ids),
+        f"""SELECT id, series_id, output_image_id FROM generations
+            WHERE id IN ({ph}) AND series_id IS NOT NULL AND status != 'note'""",
+        gen_ids,
     ).fetchall()
-    return {
-        r["id"]: {
+    out = {}
+    for r in rows:
+        info = series_order.series_info(conn, r["series_id"])
+        if r["id"] not in info.seq:
+            # Filed by a write that committed after the cached copy was read.
+            info = series_order.series_info(conn, r["series_id"], cached=False)
+            if r["id"] not in info.seq:
+                continue
+        out[r["id"]] = {
             "series_id": r["series_id"],
             "output_image_id": r["output_image_id"],
-            "seq": r["seq"],
-            "total": r["total"],
+            "seq": info.seq[r["id"]],
+            "total": len(info.rows),
         }
-        for r in rows
-    }
+    return out
 
 
 def _image_uses(conn, image_ids: list[int], *, series_only: bool) -> list[dict]:
