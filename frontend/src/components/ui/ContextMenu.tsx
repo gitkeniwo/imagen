@@ -282,11 +282,25 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
     const onResize = () => close(false);
     const onBlur = () => close(false);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (submenu) closeSubmenu(true);
+        else close(true);
+        return;
+      }
+      // Focus enters the menu one frame after it opens (see the layout
+      // effect). Until then keys land on the trigger and would reach page
+      // shortcuts, e.g. the viewer paging on ← / →. The menu owns them: take
+      // the key and move focus in now.
+      const target = event.target instanceof Node ? event.target : null;
+      if (panelRef.current?.contains(target) || submenuRef.current?.contains(target)) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       event.preventDefault();
       event.stopPropagation();
-      if (submenu) closeSubmenu(true);
-      else close(true);
+      panelRef.current
+        ?.querySelector<HTMLElement>("[data-context-focus]:not(:disabled)")
+        ?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);

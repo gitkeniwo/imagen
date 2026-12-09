@@ -90,6 +90,24 @@ test("in the viewer, ← / → / i with the menu open leave the image and panel 
   await expect(counter).not.toHaveText(position);
 });
 
+test("keys pressed before focus reaches the menu (a late frame) stay with the menu", async ({ page }) => {
+  await openViewerOn(page, "landscape-alps.jpg");
+  // Focus moves into the menu on the next animation frame; delay frames as a
+  // loaded machine does, so the keys arrive while focus is still on the image.
+  await page.evaluate(() => {
+    const raf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (cb) => raf((t) => setTimeout(() => cb(t), 300));
+  });
+  const v = viewer(page);
+  await rightClick(v.getByRole("img", { name: "landscape-alps.jpg" }));
+  await expect(contextMenu(page)).toBeVisible();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("i");
+  await expect(contextMenu(page)).toBeVisible();
+  await expect(viewerTitle(page)).toHaveText("landscape-alps.jpg");
+  await expect(v.getByRole("complementary", { name: "Image info" })).toBeVisible();
+});
+
 test("zoomed: ← / → still page, and the next image opens at Fit", async ({ page }) => {
   await openViewerOn(page, "landscape-alps.jpg");
   const v = viewer(page);

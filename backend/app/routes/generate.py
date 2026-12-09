@@ -6,7 +6,7 @@ import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import provider_config, providers, remote, storage, tagging
 from ..db import SERIES_POS_STEP, get_conn, now_timestamp
@@ -67,10 +67,76 @@ def _now() -> str:
     return now_timestamp()
 
 
+# Detached generations (body.detach). Browsers open at most ~6 HTTP/1.1
+# connections per origin, and the streaming POST holds one per running task
+# for minutes, so five running tasks left a single socket for thumbnails and
+# every other API call, and a sixth long request blocked the page entirely.
+# A detached POST answers 202 as soon as the work task exists; the client
+# then collects results (and live progress) for all of its tasks through one
+# long-poll, GET /generate/wait.
+#
+# DETACHED[cid] = {"seen": monotonic of the last wait that
+# listed cid, "result": payload | None, "done_at": monotonic | None}.
+# A loopback task nobody waits for (tab closed) stops retrying after
+# WAIT_LEASE_S, the same as a disconnect of the streaming POST; LAN tasks
+# only stop on an explicit cancel, as before. Results are kept RESULT_TTL_S
+# after they finish, so a lost wait response can be re-asked.
+DETACHED: dict[str, dict] = {}
+WAIT_LEASE_S = 45.0
+WAIT_TIMEOUT_S = 20.0  # well under WebKit's ~61 s idle drop: no keep-alive needed
+WAIT_TICK_S = 0.2
+RESULT_TTL_S = 600.0
+# Bumped on every progress event and finished detached task; a waiter
+# returns as soon as it differs from the client's `since`.
+_REVISION = {"v": 0}
+
+
+def _bump() -> None:
+    _REVISION["v"] += 1
+
+
+def _purge_detached(now: float) -> None:
+    for key in [k for k, d in DETACHED.items()
+                if d["done_at"] is not None and now - d["done_at"] > RESULT_TTL_S]:
+        DETACHED.pop(key, None)
+
+
 @router.get("/generate/progress/{cid}")
 def generate_progress(cid: str):
     """Latest in-flight phase for a queue task (sent / retrying / unknown)."""
     return PROGRESS.get(cid) or {"phase": "unknown"}
+
+
+@router.get("/generate/wait")
+async def generate_wait(ids: str = "", since: int = -1, timeout: float = WAIT_TIMEOUT_S):
+    """Long-poll for detached generations: one request for every task.
+
+    Returns as soon as one of ``ids`` has a result or any progress changed
+    since revision ``since``, else after ``timeout`` (max WAIT_TIMEOUT_S).
+    ``results`` holds the same payload the streaming POST ends with;
+    ``unknown`` lists ids this backend has never seen (e.g. it restarted).
+    While a wait is open it keeps the lease of every listed task alive.
+    """
+    cids = [c for c in dict.fromkeys(ids.split(",")) if c][:100]
+    deadline = time.monotonic() + max(0.0, min(timeout, WAIT_TIMEOUT_S))
+    while True:
+        now = time.monotonic()
+        _purge_detached(now)
+        results, unknown = {}, []
+        for c in cids:
+            d = DETACHED.get(c)
+            if d is None:
+                unknown.append(c)
+                continue
+            d["seen"] = now
+            if d["result"] is not None:
+                results[c] = d["result"]
+        rev = _REVISION["v"]
+        if results or unknown or rev != since or now >= deadline:
+            progress = {c: PROGRESS[c] for c in cids if c in PROGRESS}
+            return {"revision": rev, "results": results, "progress": progress,
+                    "unknown": unknown}
+        await asyncio.sleep(WAIT_TICK_S)
 
 
 @router.post("/generate/cancel/{cid}")
@@ -144,6 +210,11 @@ async def generate(body: GenerateRequest, request: Request):
     """
     provider, spec, resolution = _validate_provider(body)
     model = spec.id
+    if body.detach and not body.clientTaskId:
+        raise HTTPException(status_code=400, detail="detach needs a clientTaskId")
+    previous = DETACHED.get(body.clientTaskId) if body.detach else None
+    if previous is not None and previous["result"] is None:
+        raise HTTPException(status_code=409, detail="clientTaskId is still running")
     if body.markerColor is not None and body.markerColor not in _MARKER_COLORS:
         raise HTTPException(status_code=400, detail="Invalid marker color")
 
@@ -213,6 +284,7 @@ async def generate(body: GenerateRequest, request: Request):
     # result) but skips all further retries. The work task is NEVER cancelled
     # on disconnect — it must run to completion so the history row is honest.
     cid = body.clientTaskId
+    detach = body.detach
     disconnected = {"v": False}
     attempts_seen = 0
     # iPad Safari drops long connections when the tab goes to the background;
@@ -224,6 +296,7 @@ async def generate(body: GenerateRequest, request: Request):
         nonlocal attempts_seen
         if cid:
             PROGRESS[cid] = ev
+            _bump()
         if ev.get("phase") == "sent":
             try:
                 sent_attempt = int(ev.get("attempt") or 0)
@@ -232,6 +305,12 @@ async def generate(body: GenerateRequest, request: Request):
             attempts_seen = max(attempts_seen, sent_attempt)
 
     def _should_abort() -> bool:
+        # A detached loopback task whose waiter went away counts as a
+        # disconnect (sticky, like the stream's flag).
+        if detach and not lan and not disconnected["v"]:
+            seen = DETACHED.get(cid, {}).get("seen", 0.0)
+            if time.monotonic() - seen > WAIT_LEASE_S:
+                disconnected["v"] = True
         return disconnected["v"] or _is_cancelled(cid)
 
     # Persist in a worker thread (Pillow decode + thumbnail are CPU-bound and
@@ -362,13 +441,39 @@ async def generate(body: GenerateRequest, request: Request):
                 PROGRESS.pop(cid, None)
                 _clear_cancelled(cid)
 
+    def _final_payload() -> dict:
+        if task.cancelled():
+            return _payload(
+                "error", "Generation was cancelled.", None, None, None, ordered_ids
+            )
+        try:
+            return task.result()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("generation task raised (gen_id=%s)", gen_id)
+            return _payload(
+                "error", f"Unexpected backend error: {exc}", None, None, None, ordered_ids
+            )
+
     # Counted only here: every earlier return is a 4xx validation failure that
     # never reaches Vertex. Paired with generation_finished() in _run's finally,
     # so success, error, block and cancel all decrement exactly once.
+    if detach:
+        DETACHED[cid] = {"seen": time.monotonic(), "result": None, "done_at": None}
     remote.generation_started()
     task = asyncio.create_task(_run())
     _ACTIVE_TASKS.add(task)
     task.add_done_callback(_ACTIVE_TASKS.discard)
+
+    if detach:
+        def _store(_t: asyncio.Task) -> None:
+            entry = DETACHED.get(cid)
+            if entry is not None:
+                entry["result"] = _final_payload()
+                entry["done_at"] = time.monotonic()
+            _bump()
+
+        task.add_done_callback(_store)
+        return JSONResponse({"accepted": True, "clientTaskId": cid}, status_code=202)
 
     async def _stream():
         try:
@@ -387,18 +492,7 @@ async def generate(body: GenerateRequest, request: Request):
                 disconnected["v"] = True
             raise
 
-        if task.cancelled():
-            payload = _payload(
-                "error", "Generation was cancelled.", None, None, None, ordered_ids
-            )
-        else:
-            try:
-                payload = task.result()
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("generation task raised (gen_id=%s)", gen_id)
-                payload = _payload(
-                    "error", f"Unexpected backend error: {exc}", None, None, None, ordered_ids
-                )
+        payload = _final_payload()
         yield json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
 
     # No `finally` cleanup here: the work task owns PROGRESS/CANCELLED so they

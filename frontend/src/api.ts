@@ -545,6 +545,69 @@ function draftFilterQuery(params: DraftFilters): URLSearchParams {
   return q;
 }
 
+// Detached generations: POST /api/generate answers 202 at once and every
+// running task's result (and live phase) comes back through ONE long-poll,
+// GET /api/generate/wait. Holding a streaming POST per task used up the
+// browser's ~6 connections per origin: at five running tasks thumbnails and
+// API calls shared one socket, and a sixth long request stalled the page.
+interface WaitResponse {
+  revision: number;
+  results: Record<string, GenerateResult>;
+  progress: Record<string, TaskPhase>;
+  unknown: string[];
+}
+type Waiter = { resolve: (r: GenerateResult) => void; reject: (e: unknown) => void };
+const waiters = new Map<string, Waiter>();
+const progressListeners = new Set<(progress: Record<string, TaskPhase>) => void>();
+let waitLoopRunning = false;
+
+function settle(id: string, outcome: { result: GenerateResult } | { error: unknown }) {
+  const w = waiters.get(id);
+  if (!w) return;
+  waiters.delete(id);
+  if ("result" in outcome) w.resolve(outcome.result);
+  else w.reject(outcome.error);
+}
+
+async function runWaitLoop() {
+  waitLoopRunning = true;
+  let since = -1;
+  let failures = 0;
+  while (waiters.size > 0) {
+    const ids = [...waiters.keys()];
+    let res: WaitResponse;
+    try {
+      const q = new URLSearchParams({ ids: ids.join(","), since: String(since) });
+      res = await handle<WaitResponse>(await fetch(`/api/generate/wait?${q.toString()}`));
+      failures = 0;
+    } catch (err) {
+      // A dropped link fails these tasks as a dropped streaming request did
+      // (App marks remote ones "interrupted"), after two quiet retries.
+      if (!(err instanceof ApiError) && ++failures < 3) {
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      failures = 0;
+      ids.forEach((id) => settle(id, { error: err }));
+      continue;
+    }
+    since = res.revision;
+    for (const [id, result] of Object.entries(res.results)) settle(id, { result });
+    for (const id of res.unknown) {
+      settle(id, { error: new ApiError("The server no longer knows this generation.", null, 404) });
+    }
+    progressListeners.forEach((listener) => listener(res.progress));
+  }
+  waitLoopRunning = false;
+}
+
+function awaitDetached(cid: string): Promise<GenerateResult> {
+  return new Promise((resolve, reject) => {
+    waiters.set(cid, { resolve, reject });
+    if (!waitLoopRunning) void runWaitLoop();
+  });
+}
+
 export const api = {
   async getProviders(): Promise<{ providers: ProviderInfo[] }> {
     return handle(await fetch("/api/providers", { cache: "no-store" }));
@@ -649,17 +712,23 @@ export const api = {
     return handle(await fetch(`/api/images/bin/empty`, { method: "POST" }));
   },
   async generate(body: GenerateBody, signal?: AbortSignal): Promise<GenerateResult> {
-    return handle(
+    // With a clientTaskId the request is detached (202) and the result
+    // arrives through the shared wait loop; without one it streams as before.
+    const detach = Boolean(body.clientTaskId);
+    const res = await handle<GenerateResult | { accepted: true; clientTaskId: string }>(
       await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, model: normalizeModelId(body.model) }),
+        body: JSON.stringify({ ...body, model: normalizeModelId(body.model), detach }),
         signal,
       }),
     );
+    return "accepted" in res ? awaitDetached(res.clientTaskId) : res;
   },
-  async getProgress(cid: string): Promise<TaskPhase> {
-    return handle(await fetch(`/api/generate/progress/${cid}`));
+  /** Live phases of detached tasks, delivered with every wait response. */
+  onGenerateProgress(listener: (progress: Record<string, TaskPhase>) => void): () => void {
+    progressListeners.add(listener);
+    return () => progressListeners.delete(listener);
   },
   async cancelGenerate(cid: string): Promise<{ ok: boolean }> {
     return handle(

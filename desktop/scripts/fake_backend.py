@@ -10,6 +10,8 @@ PyInstaller spec only collects the ``app`` package.
 Environment:
   FAKE_DELAY_S   seconds the fake generation stays "waiting" (default 0)
   FAKE_OUTCOME   success | error | blocked (default success)
+  FAKE_WAIT_LEASE_S  shorter lease for detached generations nobody waits
+                 for (routes/generate.py WAIT_LEASE_S), for the lease check
   IMAGEN_DATA_DIR  required (same guard as the real desktop backend)
   IMAGEN_PORT      default 47860
 """
@@ -393,6 +395,11 @@ def main() -> int:
 
     install_fake_generate()
     import app.main as main_mod
+
+    if os.environ.get("FAKE_WAIT_LEASE_S"):
+        from app.routes import generate as generate_route
+
+        generate_route.WAIT_LEASE_S = float(os.environ["FAKE_WAIT_LEASE_S"])
 
     install_test_routes(main_mod.app)
 
