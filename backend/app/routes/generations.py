@@ -536,11 +536,10 @@ def list_generation_ids(
 # --- Series context (series-v2 B1a) -------------------------------------------
 # Read-only helpers for the series badge, info card and Viewer. Membership is
 # derived: an image belongs to every series whose records use it, as the output
-# or as an input. The record's position (#N) lives in one function so the
-# custom order (generations.series_pos, B2) lives in `_SERIES_ORDER`.
+# or as an input. A record's position (#N) and version (vK) come from
+# `series_order.series_info` (custom order, B2; cached until the next write).
 
 _MAX_CONTEXT_IDS = 500
-_SERIES_ORDER = "series_pos ASC, id ASC"
 
 
 def _parse_ids(raw: str) -> list[int]:
@@ -561,28 +560,25 @@ def _series_positions(conn, gen_ids: list[int]) -> dict[int, dict]:
         return {}
     ph = ",".join("?" * len(gen_ids))
     rows = conn.execute(
-        f"""WITH seqd AS (
-                SELECT id, series_id, output_image_id,
-                       ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY {_SERIES_ORDER}) AS seq,
-                       COUNT(*) OVER (PARTITION BY series_id) AS total
-                FROM generations
-                WHERE status != 'note' AND series_id IN (
-                    SELECT series_id FROM generations
-                    WHERE id IN ({ph}) AND series_id IS NOT NULL
-                )
-            )
-            SELECT * FROM seqd WHERE id IN ({ph})""",
-        (*gen_ids, *gen_ids),
+        f"""SELECT id, series_id, output_image_id FROM generations
+            WHERE id IN ({ph}) AND series_id IS NOT NULL AND status != 'note'""",
+        gen_ids,
     ).fetchall()
-    return {
-        r["id"]: {
+    out = {}
+    for r in rows:
+        info = series_order.series_info(conn, r["series_id"])
+        if r["id"] not in info.seq:
+            # Filed by a write that committed after the cached copy was read.
+            info = series_order.series_info(conn, r["series_id"], cached=False)
+            if r["id"] not in info.seq:
+                continue
+        out[r["id"]] = {
             "series_id": r["series_id"],
             "output_image_id": r["output_image_id"],
-            "seq": r["seq"],
-            "total": r["total"],
+            "seq": info.seq[r["id"]],
+            "total": len(info.rows),
         }
-        for r in rows
-    }
+    return out
 
 
 def _image_uses(conn, image_ids: list[int], *, series_only: bool) -> list[dict]:

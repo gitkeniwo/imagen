@@ -907,29 +907,11 @@ def series_order_map(series_id: int):
     """
     with get_conn() as conn:
         require_leaf(conn, series_id)
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                f"""SELECT id, prompt, model, aspect_ratio, resolution, status, created_at,
-                           output_image_id,
-                           ROW_NUMBER() OVER (ORDER BY {series_order.ORDER_SQL}) AS seq
-                    FROM generations WHERE series_id = ? AND status != 'note'
-                    ORDER BY {series_order.ORDER_SQL}""",
-                (series_id,),
-            ).fetchall()
-        ]
-        inputs: dict[int, list[int]] = {}
-        for ir in conn.execute(
-            """SELECT gi.generation_id, gi.image_id FROM generation_inputs gi
-               JOIN generations g ON g.id = gi.generation_id
-               WHERE g.series_id = ? ORDER BY gi.generation_id, gi.position""",
-            (series_id,),
-        ).fetchall():
-            inputs.setdefault(ir["generation_id"], []).append(ir["image_id"])
+        info = series_order.series_info(conn, series_id)
         keys: list[str] = []
         key_index: dict[str, int] = {}
         items = []
-        for v in series_order.group_versions(rows, inputs):
+        for v in info.versions:
             k = key_index.setdefault(v["key"], len(keys))
             if k == len(keys):
                 keys.append(v["key"])
@@ -946,7 +928,7 @@ def series_order_map(series_id: int):
         return {
             "items": items,
             "keys": keys,
-            "order_custom": series_order.order_custom(conn, series_id),
+            "order_custom": info.order_custom,
         }
 
 
@@ -1017,27 +999,8 @@ def series_versions(
             wanted = set(_RESULT_FILTERS[status])
     with get_conn() as conn:
         require_leaf(conn, series_id)
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                f"""SELECT id, prompt, model, aspect_ratio, resolution, status, provider,
-                           source, created_at, error_message, raw_finish, duration_ms,
-                           attempts, marker_color, output_image_id,
-                           ROW_NUMBER() OVER (ORDER BY {series_order.ORDER_SQL}) AS seq
-                    FROM generations WHERE series_id = ? AND status != 'note'
-                    ORDER BY {series_order.ORDER_SQL}""",
-                (series_id,),
-            ).fetchall()
-        ]
-        inputs: dict[int, list[int]] = {}
-        for ir in conn.execute(
-            """SELECT gi.generation_id, gi.image_id FROM generation_inputs gi
-               JOIN generations g ON g.id = gi.generation_id
-               WHERE g.series_id = ? ORDER BY gi.generation_id, gi.position""",
-            (series_id,),
-        ).fetchall():
-            inputs.setdefault(ir["generation_id"], []).append(ir["image_id"])
-        versions = series_order.group_versions(rows, inputs)
+        info = series_order.series_info(conn, series_id)
+        versions = info.versions
         marks = series_marks.for_series(conn, series_id)
         total = len(versions)
         top = min(cursor - 1, total) if cursor is not None else total
@@ -1113,5 +1076,5 @@ def series_versions(
             "versions": result,
             "total": total,
             "next_cursor": next_cursor,
-            "order_custom": series_order.order_custom(conn, series_id),
+            "order_custom": info.order_custom,
         }

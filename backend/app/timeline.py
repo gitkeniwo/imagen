@@ -32,33 +32,39 @@ def query_timeline(
             FROM {source} {where}
         )
     """
-    days_sql = ordered + """
-        SELECT day, COUNT(*) AS count, MIN(idx) AS first_index
-        FROM ordered GROUP BY day
-        ORDER BY (day IS NULL), day DESC
-    """
     runs_sql = ordered + """
         , marked AS (
-            SELECT idx, day, LAG(day) OVER (ORDER BY idx) AS prev FROM ordered
+            SELECT idx, day,
+                   LAG(day) OVER (ORDER BY idx) AS prev,
+                   COUNT(*) OVER () AS total
+            FROM ordered
         )
-        SELECT idx, day FROM marked
+        SELECT idx, day, total FROM marked
         WHERE idx = 0 OR day IS NOT prev
         ORDER BY idx
     """
     args = (f"{tz:+d} minutes", *params)
     with get_conn() as conn:
-        rows = conn.execute(days_sql, args).fetchall()
-        runs = conn.execute(runs_sql, args).fetchall()
-    days = [
-        {
-            "day": row["day"] or "unknown",
-            "count": row["count"],
-            "first_index": row["first_index"],
-        }
-        for row in rows
-    ]
-    return {
-        "days": days,
-        "runs": [[row["idx"], row["day"] or "unknown"] for row in runs],
-        "total": sum(day["count"] for day in days),
-    }
+        rows = conn.execute(runs_sql, args).fetchall()
+    runs = [[row["idx"], row["day"] or "unknown"] for row in rows]
+    total = rows[0]["total"] if rows else 0
+    # Every day field follows from the runs: a day's count is the sum of its
+    # run lengths and its first_index is where its first run starts (a day's
+    # minimum index is always a run start).
+    by_day: dict[str, dict] = {}
+    for i, (start, day) in enumerate(runs):
+        end = runs[i + 1][0] if i + 1 < len(runs) else total
+        entry = by_day.get(day)
+        if entry is None:
+            by_day[day] = {"day": day, "count": end - start, "first_index": start}
+        else:
+            entry["count"] += end - start
+    # Newest day first, rows without a parseable date ("unknown") last.
+    days = sorted(
+        (d for d in by_day.values() if d["day"] != "unknown"),
+        key=lambda d: d["day"],
+        reverse=True,
+    )
+    if "unknown" in by_day:
+        days.append(by_day["unknown"])
+    return {"days": days, "runs": runs, "total": total}
