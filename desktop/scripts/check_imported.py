@@ -61,7 +61,7 @@ with TestClient(app, base_url="http://127.0.0.1") as c:
     check(r.status_code == 200, f"import 200 ({r.status_code} {r.text[:120]})")
     body = r.json()
     check(body["imported"] == 2 and body["skipped"] == 2, f"imported 2, skipped 2: {body['imported']}/{body['skipped']}")
-    new_ids = [i["id"] for i in body["images"]]
+    new_ids = body["ids"]
     with db.get_conn() as conn:
         for iid in new_ids:
             img = conn.execute("SELECT * FROM images WHERE id = ?", (iid,)).fetchone()
@@ -88,9 +88,16 @@ with TestClient(app, base_url="http://127.0.0.1") as c:
     body = c.post("/api/images/import", files=files(4)).json()
     with db.get_conn() as conn:
         check(conn.execute("SELECT 1 FROM image_tags WHERE image_id = ?",
-                           (body["images"][0]["id"],)).fetchone() is None, "import without tag adds none")
+                           (body["ids"][0],)).fetchone() is None, "import without tag adds none")
     check(c.post("/api/images/import", files=files(5), data={"tagId": "99999"}).status_code == 404,
           "unknown tag 404")
+    bad = c.post("/api/images/import", files=[("files", ("x.png", b"not an image", "image/png")), *files(11)]).json()
+    check(bad["failed"] == 1 and bad["imported"] == 1, f"a bad file fails alone ({bad})")
+    # Big id lists are chunked (> 500 ids, mostly missing).
+    r = c.post("/api/images/convert", json={"imageIds": list(range(100000, 101200)), "to": "imported"}).json()
+    check(r["skipped"]["missing"] == 1200, "1200 missing ids in one request")
+    r = c.get("/api/images/records", params={"ids": ",".join(map(str, range(1, 1201)))})
+    check(r.status_code == 200 and len(r.json()["items"]) == 1200, "records for 1200 ids")
 
     # In-app image: a vertex record.
     inapp = c.post("/api/images", files=files(6)).json()["images"][0]["id"]

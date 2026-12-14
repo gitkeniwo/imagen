@@ -673,7 +673,7 @@ export const api = {
   async importImages(
     files: File[],
     tagId: number | null,
-  ): Promise<{ imported: number; skipped: number; images: ImageRow[] }> {
+  ): Promise<{ imported: number; skipped: number; failed: number; ids: number[] }> {
     const fd = new FormData();
     files.forEach((f) => fd.append("files", f));
     if (tagId !== null) fd.append("tagId", String(tagId));

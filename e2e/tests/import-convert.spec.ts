@@ -159,7 +159,7 @@ test("batch menu converts the selection", async ({ page }) => {
   await page.getByRole("button", { name: "Select", exact: true }).click();
   await (await shownLibTile(page, "texture-terrazzo.png")).click();
   await rightClick(await shownLibTile(page, "texture-confetti.webp"));
-  await contextMenu(page).getByRole("menuitem", { name: "Convert 2 to Imported" }).click();
+  await contextMenu(page).getByRole("menuitem", { name: "Convert to Imported" }).click();
   await expect(toasts(page)).toContainText("Converted 2 to Imported.");
   await expect.poll(() => recordKind(page, a.id)).toBe("imported");
   expect(await recordKind(page, b.id)).toBe("imported");

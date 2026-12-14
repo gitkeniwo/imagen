@@ -12,6 +12,28 @@ function isExternalFileDrag(dt: DataTransfer | null) {
   return isFileDrag(dt) && !isImageDrag(dt);
 }
 
+// Large drops go up in small sequential batches, so neither the webview nor
+// the backend holds hundreds of files at once.
+const BATCH_FILES = 16;
+const BATCH_BYTES = 32 * 1024 * 1024;
+
+export function importBatches(files: File[]): File[][] {
+  const out: File[][] = [];
+  let cur: File[] = [];
+  let bytes = 0;
+  for (const f of files) {
+    if (cur.length && (cur.length >= BATCH_FILES || bytes + f.size > BATCH_BYTES)) {
+      out.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(f);
+    bytes += f.size;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
 export function useSideImportDrop({
   tag,
   onImported,
@@ -22,22 +44,40 @@ export function useSideImportDrop({
   const { t } = useI18n();
   const toast = useToast();
   const [over, setOver] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // Files sent so far / total, while an import runs.
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const busy = progress !== null;
   const depth = useRef(0);
 
   const runImport = useCallback(
     async (files: File[]) => {
       const images = files.filter((f) => !f.type || f.type.startsWith("image/"));
-      if (images.length === 0) return;
-      setBusy(true);
+      if (images.length === 0 || busy) return;
+      const total = { imported: 0, skipped: 0, failed: 0 };
+      let done = 0;
+      setProgress({ done, total: images.length });
       try {
-        const res = await api.importImages(images, tag?.id ?? null);
-        onImported();
-        toast(t("import_done", { n: res.imported, m: res.skipped }), "success");
+        for (const batch of importBatches(images)) {
+          const res = await api.importImages(batch, tag?.id ?? null);
+          total.imported += res.imported;
+          total.skipped += res.skipped;
+          total.failed += res.failed;
+          done += batch.length;
+          setProgress({ done, total: images.length });
+        }
       } catch (e) {
         toast(t("import_failed", { msg: (e as Error).message }));
       } finally {
-        setBusy(false);
+        setProgress(null);
+        // One refresh for the whole drop, also after a partial failure.
+        if (total.imported || total.skipped) onImported();
+      }
+      if (done === images.length) {
+        const text = t("import_done", { n: total.imported, m: total.skipped });
+        toast(
+          total.failed ? `${text} ${t("import_failed_n", { n: total.failed })}` : text,
+          total.failed ? "info" : "success",
+        );
       }
     },
     [onImported, t, tag, toast],
@@ -73,11 +113,11 @@ export function useSideImportDrop({
 
   const overlay =
     over || busy ? (
-      <div className="side-import-drop" aria-hidden={!over}>
+      <div className={`side-import-drop${over ? "" : " busy"}`} aria-hidden={!over}>
         <span className="file-drop-pill">
           <Icon name="upload" size="sm" />
-          {busy && !over
-            ? t("import_busy")
+          {progress && !over
+            ? t("import_busy", { done: progress.done, total: progress.total })
             : tag
               ? t("import_drop_tag", { tag: tag.name })
               : t("import_drop_title")}

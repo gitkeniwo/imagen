@@ -488,13 +488,12 @@ export default function History({
         });
       }
     }
-    const imgSeries = isOutput ? await fetchImageSeries(img.id) : [];
+    const [imgSeries, recordInfos] = await Promise.all([
+      isOutput ? fetchImageSeries(img.id) : Promise.resolve([]),
+      records.load([img.id]),
+    ]);
     // The card's own record for its output; the newest record for an input.
-    const recordItems = records.single(
-      img,
-      (await records.load([img.id])).get(img.id),
-      isOutput ? generation : undefined,
-    );
+    const recordItems = records.single(img, recordInfos.get(img.id), isOutput ? generation : undefined);
     const seriesSection: ContextMenuSection = isOutput
       ? series.section([generation.series_id], targetFor([generation]))
       : [];

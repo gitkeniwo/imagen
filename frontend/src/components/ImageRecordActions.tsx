@@ -84,27 +84,21 @@ export function useImageRecordActions(onChanged?: () => void) {
     return items;
   };
 
-  /** Items for a selection: convert whichever images qualify, with counts. */
-  const batch = (ids: number[], infos: RecordInfoMap): ContextMenuItem[] => {
-    const toImported = ids.filter((id) => infos.get(id)?.kind === "none");
-    const toUpload = ids.filter((id) => infos.get(id)?.kind === "imported");
-    const items: ContextMenuItem[] = [];
-    if (toImported.length) {
-      items.push({
-        icon: "generated",
-        label: t("convert_to_imported_n", { n: toImported.length }),
-        onSelect: () => void convert(toImported, "imported"),
-      });
-    }
-    if (toUpload.length) {
-      items.push({
-        icon: "uploaded",
-        label: t("convert_to_upload_n", { n: toUpload.length }),
-        onSelect: () => void convert(toUpload, "upload"),
-      });
-    }
-    return items;
-  };
+  /** Items for a selection. They open the menu at once (no lookup for a
+   *  large selection); the backend skips images that don't qualify and the
+   *  toast reports converted / skipped counts. */
+  const batch = (ids: number[]): ContextMenuItem[] => [
+    {
+      icon: "generated",
+      label: t("convert_to_imported"),
+      onSelect: () => void convert(ids, "imported"),
+    },
+    {
+      icon: "uploaded",
+      label: t("convert_to_upload"),
+      onSelect: () => void convert(ids, "upload"),
+    },
+  ];
 
   const close = () => setModal(null);
   const saved = () => {

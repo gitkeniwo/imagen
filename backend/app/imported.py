@@ -31,19 +31,58 @@ def create_bare_record(conn, image_id: int) -> int:
     return cur.lastrowid
 
 
+# Bound on ids per IN (...) list.
+CHUNK = 500
+
+
+def chunks(ids: list[int], size: int = CHUNK):
+    for i in range(0, len(ids), size):
+        yield ids[i:i + size]
+
+
 def record_kinds(conn, image_ids: list[int]) -> dict[int, dict]:
     """``{image_id: {"total": n, "manual": m}}`` over records outputting it."""
-    if not image_ids:
-        return {}
-    ph = ",".join("?" * len(image_ids))
-    rows = conn.execute(
-        f"""SELECT output_image_id AS id, COUNT(*) AS total,
-                   SUM(source = 'manual' AND status != 'note') AS manual
-            FROM generations WHERE output_image_id IN ({ph})
-            GROUP BY output_image_id""",
-        image_ids,
-    ).fetchall()
-    return {r["id"]: {"total": r["total"], "manual": r["manual"] or 0} for r in rows}
+    out: dict[int, dict] = {}
+    for part in chunks(image_ids):
+        ph = ",".join("?" * len(part))
+        for r in conn.execute(
+            f"""SELECT output_image_id AS id, COUNT(*) AS total,
+                       SUM(source = 'manual' AND status != 'note') AS manual
+                FROM generations WHERE output_image_id IN ({ph})
+                GROUP BY output_image_id""",
+            part,
+        ).fetchall():
+            out[r["id"]] = {"total": r["total"], "manual": r["manual"] or 0}
+    return out
+
+
+def latest_records(conn, image_ids: list[int], sort_at: str) -> dict[int, int]:
+    """``{image_id: newest record id}`` (History order, notes excluded)."""
+    out: dict[int, int] = {}
+    for part in chunks(image_ids):
+        ph = ",".join("?" * len(part))
+        for r in conn.execute(
+            f"""SELECT output_image_id AS img, id FROM (
+                    SELECT output_image_id, id, ROW_NUMBER() OVER (
+                        PARTITION BY output_image_id
+                        ORDER BY {sort_at} DESC, id DESC) AS rn
+                    FROM generations
+                    WHERE output_image_id IN ({ph}) AND status != 'note')
+                WHERE rn = 1""",
+            part,
+        ).fetchall():
+            out[r["img"]] = r["id"]
+    return out
+
+
+def live_ids(conn, image_ids: list[int]) -> set[int]:
+    out: set[int] = set()
+    for part in chunks(image_ids):
+        ph = ",".join("?" * len(part))
+        out.update(r["id"] for r in conn.execute(
+            f"SELECT id FROM images WHERE id IN ({ph})", part
+        ).fetchall())
+    return out
 
 
 def _generation_columns(conn) -> list[str]:

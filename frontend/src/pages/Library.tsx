@@ -679,11 +679,8 @@ export default function Library({
       }
       const images = known.length ? known : [img];
       const count = idList.length;
-      const [seriesTarget, recordInfos] = await Promise.all([
-        seriesTargetFor(idList),
-        picker ? Promise.resolve(new Map()) : records.load(idList),
-      ]);
-      const convertItems = records.batch(idList, recordInfos);
+      const seriesTarget = await seriesTargetFor(idList);
+      const convertItems = picker ? [] : records.batch(idList);
       const folders: ContextMenuSection[] = [
         [
           {
@@ -772,10 +769,12 @@ export default function Library({
       },
     ];
     const seriesTarget = img.source === "generated" ? await seriesTargetFor([img.id]) : null;
-    const imgSeries = !picker ? await fetchImageSeries(img.id) : [];
-    const recordItems = !picker
-      ? records.single(img, (await records.load([img.id])).get(img.id))
-      : [];
+    // Both lookups in parallel: the record one adds no wait of its own.
+    const [imgSeries, recordInfos] = await Promise.all([
+      !picker ? fetchImageSeries(img.id) : Promise.resolve([]),
+      !picker ? records.load([img.id]) : Promise.resolve(new Map()),
+    ]);
+    const recordItems = !picker ? records.single(img, recordInfos.get(img.id)) : [];
     const sections: ContextMenuSection[] = [
       [
         {

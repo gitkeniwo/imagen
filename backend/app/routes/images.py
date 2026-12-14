@@ -57,42 +57,54 @@ async def import_images(
     defaults, created now) and the optional tag. A file whose sha256 is
     already in the library is skipped entirely: no record, no tag (a copy in
     the bin is restored, as with a normal upload).
+
+    The client sends large drops in small batches. Files are handled one at
+    a time: hashing, decoding and thumbnailing run in a worker thread, and
+    each file's bytes are released before the next one is read. A file that
+    is not a supported image counts as ``failed``; the rest still import.
     """
-    payloads = []
+    if tagId is not None:
+        with get_conn() as conn:
+            if not conn.execute("SELECT 1 FROM tags WHERE id = ?", (tagId,)).fetchone():
+                raise HTTPException(status_code=404, detail="Tag not found")
+
+    def _one(data: bytes, name: str, mime: str) -> int | None:
+        """Import one file. Returns the new image id, or None if skipped."""
+        sha = hashlib.sha256(data).hexdigest()
+        with get_conn() as conn:
+            if conn.execute("SELECT 1 FROM images WHERE sha256 = ?", (sha,)).fetchone():
+                # Existing: no record, no tag (a binned copy is restored).
+                storage.store_image(conn, data, name, mime, source="upload")
+                return None
+            row = storage.store_image(conn, data, name, mime, source="upload")
+            imported.create_bare_record(conn, row["id"])
+            if tagId is not None:
+                tagging.apply_tags(conn, [row["id"]], [tagId])
+            conn.commit()
+            return row["id"]
+
+    ids: list[int] = []
+    skipped = failed = 0
     for f in files:
         data = await f.read()
-        if data:
-            payloads.append((data, f.filename or "upload", f.content_type or "image/png"))
-
-    def _store() -> dict:
-        images, skipped = [], 0
-        with get_conn() as conn:
-            if tagId is not None and not conn.execute(
-                "SELECT 1 FROM tags WHERE id = ?", (tagId,)
-            ).fetchone():
-                raise HTTPException(status_code=404, detail="Tag not found")
-            for data, name, mime in payloads:
-                sha = hashlib.sha256(data).hexdigest()
-                if conn.execute(
-                    "SELECT 1 FROM images WHERE sha256 = ?", (sha,)
-                ).fetchone():
-                    storage.store_image(conn, data, name, mime, source="upload")
-                    skipped += 1
-                    continue
-                row = storage.store_image(conn, data, name, mime, source="upload")
-                imported.create_bare_record(conn, row["id"])
-                if tagId is not None:
-                    tagging.apply_tags(conn, [row["id"]], [tagId])
-                images.append(storage.get_image(conn, row["id"]))
-            conn.commit()
-            tagging.attach_tags(conn, images)
-        return {"imported": len(images), "skipped": skipped,
-                "images": storage.public_images(images)}
-
-    try:
-        return await asyncio.to_thread(_store)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        await f.close()
+        if not data:
+            failed += 1
+            continue
+        try:
+            new_id = await asyncio.to_thread(
+                _one, data, f.filename or "upload", f.content_type or "image/png"
+            )
+        except ValueError:
+            failed += 1
+            continue
+        finally:
+            del data
+        if new_id is None:
+            skipped += 1
+        else:
+            ids.append(new_id)
+    return {"imported": len(ids), "skipped": skipped, "failed": failed, "ids": ids}
 
 
 @router.get("/records")
@@ -107,20 +119,7 @@ def image_records(ids: str = Query("")):
     items = []
     with get_conn() as conn:
         kinds = imported.record_kinds(conn, id_list)
-        latest: dict[int, int] = {}
-        if id_list:
-            ph = ",".join("?" * len(id_list))
-            for r in conn.execute(
-                f"""SELECT output_image_id AS img, id FROM (
-                        SELECT output_image_id, id, ROW_NUMBER() OVER (
-                            PARTITION BY output_image_id
-                            ORDER BY {GENERATION_SORT_AT} DESC, id DESC) AS rn
-                        FROM generations
-                        WHERE output_image_id IN ({ph}) AND status != 'note')
-                    WHERE rn = 1""",
-                id_list,
-            ).fetchall():
-                latest[r["img"]] = r["id"]
+        latest = imported.latest_records(conn, id_list, GENERATION_SORT_AT)
     for image_id in id_list:
         k = kinds.get(image_id)
         kind = "none" if not k else ("imported" if k["manual"] == k["total"] else "app")
@@ -144,12 +143,7 @@ def convert_images(body: ImageConvert):
     skipped = {"missing": 0, "has_records": 0, "in_app": 0, "no_records": 0}
     snapshots = []
     with get_conn() as conn:
-        live = {
-            r["id"]
-            for r in conn.execute(
-                f"SELECT id FROM images WHERE id IN ({','.join('?' * len(ids))})", ids
-            ).fetchall()
-        } if ids else set()
+        live = imported.live_ids(conn, ids)
         kinds = imported.record_kinds(conn, ids)
         for image_id in ids:
             if image_id not in live:

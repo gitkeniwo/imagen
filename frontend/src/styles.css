@@ -947,6 +947,11 @@ body.resizing-sidebar .side-panel {
   pointer-events: none;
 }
 .side-import-hint { color: var(--muted); font-size: var(--fs-sm); }
+/* Import running after the drop: only the progress pill, panel stays usable. */
+.side-import-drop.busy {
+  inset: auto 0 var(--space-4) 0; padding: 0;
+  border: none; background: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+}
 
 /* Segmented control: a tinted track with the selected option raised. */
 .seg {
