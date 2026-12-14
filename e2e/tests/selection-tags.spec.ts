@@ -112,3 +112,49 @@ test("batch remove-tag lists only tags the selected images carry", async ({ page
     .poll(async () => (await imageByName(page, "product-mug.webp")).tags.map((t) => t.name))
     .not.toContain("产品");
 });
+
+test("tag chip has no hover delete cross; right-click renames inline and shows duplicates as an error", async ({ page }) => {
+  const row = page.locator(".tag-filter-row");
+  await expect(row.locator(".tag-chip-del")).toHaveCount(0);
+  const chip = row.locator(".tag-chip").filter({ hasText: /^产品/ }).first();
+  const id = await page.evaluate(async () => {
+    const body = await (await fetch("/api/tags")).json();
+    const tags = Array.isArray(body) ? body : body.tags;
+    return tags.find((t: { name: string }) => t.name === "产品").id as number;
+  });
+  await rightClick(chip);
+  await contextMenu(page).getByRole("menuitem", { name: "Rename tag" }).click();
+  const input = row.getByRole("textbox", { name: "Rename tag" });
+  await expect(input).toBeFocused();
+  await input.fill("e2e-renamed");
+  await page.keyboard.press("Enter");
+  await expect(row.locator(".tag-chip").filter({ hasText: /^e2e-renamed/ })).toBeVisible();
+  const afterBody = await (await page.request.get("/api/tags")).json();
+  const after = Array.isArray(afterBody) ? afterBody : afterBody.tags;
+  expect(after.find((t: { id: number; name: string }) => t.id === id).name).toBe("e2e-renamed");
+
+  // Duplicate name: stays unchanged and a toast explains.
+  const other = row.locator(".tag-chip").filter({ hasText: /^(?!e2e-renamed|All)/ }).nth(0);
+  const otherName = ((await other.textContent()) ?? "").replace(/\d+$/, "");
+  const renamed = row.locator(".tag-chip").filter({ hasText: /^e2e-renamed/ });
+  await rightClick(renamed);
+  await contextMenu(page).getByRole("menuitem", { name: "Rename tag" }).click();
+  await row.getByRole("textbox", { name: "Rename tag" }).fill(otherName);
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(/already exists/)).toBeVisible();
+  await expect(renamed).toBeVisible();
+});
+
+test("keyboard: Shift+F10 on a tag chip opens the menu; delete confirms and clears the active filter", async ({ page }) => {
+  const row = page.locator(".tag-filter-row");
+  const chip = row.locator(".tag-chip").filter({ hasText: /^产品/ }).first();
+  await chip.click();
+  await expect(chip).toHaveClass(/\bon\b/);
+  await chip.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(contextMenu(page)).toBeVisible();
+  await contextMenu(page).getByRole("menuitem", { name: "Delete tag" }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(row.locator(".tag-chip").filter({ hasText: /^产品/ })).toHaveCount(0);
+  await expect(row.locator(".tag-chip.on")).toHaveText("All");
+});

@@ -452,3 +452,21 @@ test("Drafts has the shared position line and scrubber drawer", async ({ page })
   await expect(panel.locator(".drafts-vgrid")).toBeVisible();
   await expectJumpControls(page, panel);
 });
+
+test.describe("tag chip long-press", () => {
+  test.use({ freshLibrary: true });
+
+  test("long-press opens the tag menu without toggling the filter; a tap still filters", async ({ page }) => {
+    const chip = page.locator(".phone-tagscroll .tag-chip").filter({ hasText: /^产品/ }).first();
+    await longPress(page, chip, 800);
+    await expect(contextMenu(page)).toBeVisible();
+    await expect(chip).not.toHaveClass(/\bon\b/);
+    await contextMenu(page).getByRole("menuitem", { name: "Delete tag" }).click();
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(page.locator(".phone-tagscroll .tag-chip").filter({ hasText: /^产品/ })).toHaveCount(0);
+
+    const other = page.locator(".phone-tagscroll .tag-chip").nth(1);
+    await tap(page, other);
+    await expect(other).toHaveClass(/\bon\b/);
+  });
+});
