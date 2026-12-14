@@ -1,4 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { useImageRecordActions } from "../components/ImageRecordActions";
 import { api, type Generation, type GenerationFilters, type ImageRow, providerOf } from "../api";
 import { useI18n } from "../i18n";
 import { useProviders } from "../useProviders";
@@ -247,8 +248,9 @@ export default function Favorites({
   };
 
   const series = useSeriesActions(changed);
+  const records = useImageRecordActions(changed);
 
-  const openFavoriteMenu = (
+  const openFavoriteMenu = async (
     generation: Generation,
     img: ImageRow,
     isOutput: boolean,
@@ -317,6 +319,12 @@ export default function Favorites({
         });
       }
     }
+    // The card's own record for its output; the newest record for an input.
+    const recordItems = records.single(
+      img,
+      (await records.load([img.id])).get(img.id),
+      isOutput ? generation : undefined,
+    );
     openContextMenu({
       x,
       y,
@@ -326,7 +334,7 @@ export default function Favorites({
       sourceLabel: generation.source === "manual" ? t("imported_badge") : undefined,
       quickActions,
       seriesMarks: series.markRow(imgSeries, img.id) ?? undefined,
-      sections: [recordActions, seriesRows].filter((section) => section.length > 0),
+      sections: [recordActions, recordItems, seriesRows].filter((section) => section.length > 0),
       ariaLabel: t("image_menu"),
     });
   };
@@ -414,6 +422,7 @@ export default function Favorites({
 
   return (
     <div ref={rootRef}>
+      {records.dialog}
       <div className="history-toolbar" ref={stickyRef}>
         <div className="history-toolbar-row">
           <SearchBox

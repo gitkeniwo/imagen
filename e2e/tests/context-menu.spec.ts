@@ -35,6 +35,9 @@ test("library thumbnail menu matches the image", async ({ page }) => {
     "Tags",
     "Open “Perfume poster”",
     "Add to series",
+    // Made in the app: record actions, no Uploaded ⇄ Imported conversion.
+    "Edit note & tags",
+    "Duplicate as new record",
     "Move to Bin",
   ]);
   await expect(contextMenu(page)).toContainText("2400×1350 · PNG · Generated");
@@ -53,6 +56,9 @@ test("library thumbnail menu matches the image", async ({ page }) => {
     // An input of records in two series (series-v2 B1a).
     "Open series",
     "Add to series",
+    // No record produces it: create one, or convert it to Imported.
+    "Create record…",
+    "Convert to Imported",
     "Move to Bin",
   ]);
   await expect(contextMenu(page)).toContainText("1920×1080 · JPEG · Uploaded");

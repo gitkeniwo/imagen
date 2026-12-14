@@ -37,6 +37,30 @@ export interface ImageRow {
   mark?: SeriesMark | null;
 }
 
+// Which records produce an image (GET /api/images/records): `none` = no
+// record (Uploaded or an orphan output), `imported` = manual records only,
+// `app` = made in the app. `latest` is the newest record id.
+export type ImageRecordKind = "none" | "imported" | "app";
+export interface ImageRecordInfo {
+  id: number;
+  kind: ImageRecordKind;
+  latest: number | null;
+}
+
+export interface ConvertSkipped {
+  missing: number;
+  has_records: number;
+  in_app: number;
+  no_records: number;
+}
+// Opaque: handed back to undoConvert as-is.
+export type ConvertSnapshot = Record<string, unknown>;
+export interface ConvertResult {
+  converted: number;
+  skipped: ConvertSkipped;
+  snapshots?: ConvertSnapshot[];
+}
+
 export interface Generation {
   id: number;
   prompt: string;
@@ -643,6 +667,27 @@ export const api = {
     const fd = new FormData();
     files.forEach((f) => fd.append("files", f));
     return handle(await fetch("/api/images", { method: "POST", body: fd }));
+  },
+  // Drag-to-import: new files become Imported (bare manual record, optional
+  // tag); files already in the library are skipped untouched.
+  async importImages(
+    files: File[],
+    tagId: number | null,
+  ): Promise<{ imported: number; skipped: number; failed: number; ids: number[] }> {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f));
+    if (tagId !== null) fd.append("tagId", String(tagId));
+    return handle(await fetch("/api/images/import", { method: "POST", body: fd }));
+  },
+  async imageRecords(ids: number[]): Promise<{ items: ImageRecordInfo[] }> {
+    if (ids.length === 0) return { items: [] };
+    return handle(await fetch(`/api/images/records?ids=${ids.join(",")}`, { cache: "no-store" }));
+  },
+  async convertImages(imageIds: number[], to: "imported" | "upload"): Promise<ConvertResult> {
+    return handle(await fetch("/api/images/convert", jsonInit("POST", { imageIds, to })));
+  },
+  async undoConvert(snapshots: ConvertSnapshot[]): Promise<{ restored: number }> {
+    return handle(await fetch("/api/images/convert/undo", jsonInit("POST", { snapshots })));
   },
   async listImages(
     params: LibraryFilters & { limit?: number; offset?: number } = {},

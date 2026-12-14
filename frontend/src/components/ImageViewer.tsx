@@ -3,6 +3,7 @@ import {
   api,
   DerivedGeneration,
   Generation,
+  type ImageRecordKind,
   ImageRow,
   imgFileUrl,
   imgThumbUrl,
@@ -23,6 +24,7 @@ import TagPicker from "./TagPicker";
 import { useToast } from "./Toast";
 import { useConfirm } from "./ConfirmDialog";
 import AddHistoryModal from "./AddHistoryModal";
+import { convertTargetFor, useImageConvert } from "../imageConvert";
 import Icon from "./ui/Icon";
 import { Button, IconButton } from "./ui/Button";
 import Menu from "./ui/Menu";
@@ -203,6 +205,9 @@ export default function ImageViewer({
   const [copied, setCopied] = useState(false);
   const [editingGen, setEditingGen] = useState<Generation | null>(null);
   const [duplicatingGen, setDuplicatingGen] = useState<Generation | null>(null);
+  const [creatingRecord, setCreatingRecord] = useState(false);
+  // none | imported | app — decides "Convert to Imported/Uploaded".
+  const [recordKind, setRecordKind] = useState<ImageRecordKind | undefined>(undefined);
   // While zoomed the on-screen arrows and edge zones hide (a click there would
   // pan), but ←/→ still page; ZoomStage resets the next image to fit.
   const [zoomed, setZoomed] = useState(false);
@@ -389,18 +394,44 @@ export default function ImageViewer({
     }
   };
 
-  const toggleSource = async () => {
-    const prev = source;
-    const next = source === "generated" ? "upload" : "generated";
-    setSource(next);
-    try {
-      await api.patchImage(current.id, { source: next });
-      current.source = next; // keep the in-memory row in sync for re-open
-      onChanged?.();
-    } catch (e) {
-      setSource(prev);
-      toast(t("op_failed", { msg: (e as Error).message }));
-    }
+  const loadRecordKind = useCallback((imageId: number) => {
+    api
+      .imageRecords([imageId])
+      .then((r) => setRecordKind(r.items[0]?.kind))
+      .catch(() => setRecordKind(undefined));
+  }, []);
+  useEffect(() => {
+    setRecordKind(undefined);
+    loadRecordKind(current.id);
+  }, [current.id, loadRecordKind]);
+
+  // Also runs after an Undo: re-read the shown image's records and source.
+  const currentRef = useRef(current);
+  currentRef.current = current;
+  const afterConvert = useCallback(() => {
+    onChanged?.();
+    const img = currentRef.current;
+    loadRecordKind(img.id);
+    api
+      .lookupImages([img.id])
+      .then((r) => {
+        const row = r.images[0];
+        if (!row || currentRef.current.id !== row.id) return;
+        img.source = row.source;
+        setSource(row.source);
+      })
+      .catch(() => {});
+    loadGenRef.current(img.id).then(setGen).catch(() => setGen(null));
+  }, [onChanged, loadRecordKind]);
+  const loadGenRef = useRef(loadGen);
+  loadGenRef.current = loadGen;
+  const convertImages = useImageConvert(afterConvert);
+  const convertTarget = convertTargetFor(recordKind);
+  const convertCurrent = async () => {
+    if (!convertTarget) return;
+    const img = current;
+    // afterConvert refreshes the viewer (also after an Undo).
+    await convertImages([img.id], convertTarget);
   };
 
   const saveNote = async () => {
@@ -813,11 +844,16 @@ export default function ImageViewer({
               { icon: "duplicate" as const, label: t("duplicate_record"), onSelect: () => setDuplicatingGen(gen) },
             ]
           : []),
-        {
-          icon: source === "upload" ? ("generated" as const) : ("uploaded" as const),
-          label: source === "upload" ? t("mark_as_generated") : t("mark_as_upload"),
-          onSelect: toggleSource,
-        },
+        ...(!gen && recordKind === "none"
+          ? [{ icon: "add" as const, label: t("create_record"), onSelect: () => setCreatingRecord(true) }]
+          : []),
+        ...(convertTarget
+          ? [{
+              icon: convertTarget === "imported" ? ("generated" as const) : ("uploaded" as const),
+              label: convertTarget === "imported" ? t("convert_to_imported") : t("convert_to_upload"),
+              onSelect: () => void convertCurrent(),
+            }]
+          : []),
       ]}
       renderTrigger={({ open, toggle }) => (
         <IconButton
@@ -1160,15 +1196,12 @@ export default function ImageViewer({
               />
             </div>
             <div className="viewer-meta">
-              <button
-                type="button"
-                className={`badge source-badge ${source}`}
-                title={source === "upload" ? t("mark_as_generated") : t("mark_as_upload")}
-                onClick={toggleSource}
-              >
+              <span className={`badge source-badge ${source}`}>
                 <Icon name={source === "upload" ? "uploaded" : "generated"} size="sm" />
-                {source === "upload" ? t("tag_upload") : t("tag_generated")}
-              </button>
+                {recordKind === "imported"
+                  ? t("imported_badge")
+                  : source === "upload" ? t("tag_upload") : t("tag_generated")}
+              </span>
               <span>{current.width}×{current.height}</span>
               <span className="sep">·</span>
               <span>
@@ -1413,6 +1446,22 @@ export default function ImageViewer({
           onClose={() => setEditingGen(null)}
           onSaved={() => {
             setEditingGen(null);
+            refreshGeneration();
+            loadRecordKind(current.id);
+            onChanged?.();
+          }}
+        />
+      )}
+      {creatingRecord && (
+        <AddHistoryModal
+          initialOutput={current}
+          aboveViewer
+          onClose={() => setCreatingRecord(false)}
+          onSaved={() => {
+            setCreatingRecord(false);
+            setSource("generated");
+            current.source = "generated";
+            loadRecordKind(current.id);
             refreshGeneration();
             onChanged?.();
           }}
