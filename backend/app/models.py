@@ -178,6 +178,34 @@ class ImageConvertUndo(BaseModel):
     snapshots: list[dict]
 
 
+class BatchImages(BaseModel):
+    imageIds: list[int]
+
+
+class BatchPromptEdit(BaseModel):
+    mode: Literal["replace", "append"]
+    text: str
+
+
+class BatchInputsEdit(BaseModel):
+    mode: Literal["replace", "append"]
+    imageIds: list[int] = Field(default_factory=list)
+
+
+class BatchRecordEdit(BaseModel):
+    """Batch edit of the newest record of each image. Omitted fields keep
+    their stored values; ``seriesId: null`` (sent explicitly) unfiles."""
+    imageIds: list[int]
+    prompt: Optional[BatchPromptEdit] = None
+    model: Optional[str] = None
+    aspectRatio: Optional[str] = None
+    resolution: Optional[str] = None
+    provider: Optional[str] = None
+    status: Optional[str] = None
+    seriesId: Optional[int] = None
+    inputs: Optional[BatchInputsEdit] = None
+
+
 class ImagePatch(BaseModel):
     starred: Optional[bool] = None
     filename: Optional[str] = None

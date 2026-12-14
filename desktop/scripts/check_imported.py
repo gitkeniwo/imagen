@@ -175,6 +175,61 @@ with TestClient(app, base_url="http://127.0.0.1") as c:
     imp = c.get("/api/images", params={"source": "imported"}).json()["images"]
     check(not ({i["id"] for i in imp} & set(new_ids + [orphan])), "gone from Imported")
 
+    # ---------- batch edit of records (newest record per image) ----------
+    a = c.post("/api/images", files=files(20)).json()["images"][0]["id"]
+    b = c.post("/api/images", files=files(21)).json()["images"][0]["id"]
+    bare = c.post("/api/images", files=files(22)).json()["images"][0]["id"]
+    i1 = c.post("/api/images", files=files(23)).json()["images"][0]["id"]
+    i2 = c.post("/api/images", files=files(24)).json()["images"][0]["id"]
+    i3 = c.post("/api/images", files=files(25)).json()["images"][0]["id"]
+    s2 = c.post("/api/series", json={"name": "S2", "kind": "series"}).json()
+
+    def manual(out, prompt, inputs, at):
+        return c.post("/api/generations/manual", json={
+            "prompt": prompt, "model": "gemini-3-pro-image", "aspectRatio": "1:1", "status": "success",
+            "inputImageIds": inputs, "outputImageId": out, "createdAt": at}).json()["id"]
+
+    old_a = manual(a, "old a", [], "2024-01-01T00:00:00+00:00")
+    new_a = manual(a, "new a", [i1], "2025-01-01T00:00:00+00:00")
+    gen_b = manual(b, "b", [], "2025-02-01T00:00:00+00:00")
+    summ = c.post("/api/generations/batch-summary", json={"imageIds": [a, b, bare]}).json()
+    check(summ["records"] == 2 and summ["noRecord"] == 1, f"summary counts {summ['records']}/{summ['noRecord']}")
+    check(summ["fields"]["model"] == {"mixed": False, "value": "gemini-3-pro-image"}, "summary shared model")
+    check(summ["fields"]["prompt"]["mixed"] and summ["fields"]["inputIds"]["mixed"], "summary mixed prompt/inputs")
+
+    r = c.post("/api/generations/batch-edit", json={
+        "imageIds": [a, b, bare], "prompt": {"mode": "append", "text": "sunset"},
+        "aspectRatio": "16:9", "inputs": {"mode": "append", "imageIds": [i2, i1]},
+        "seriesId": s2["id"]}).json()
+    check(r["updated"] == 2 and r["skipped"] == 1 and r["series"] == [s2["id"]], f"batch edit result {r}")
+    with db.get_conn() as conn:
+        g = {row["id"]: dict(row) for row in conn.execute(
+            "SELECT * FROM generations WHERE id IN (?, ?, ?)", (old_a, new_a, gen_b)).fetchall()}
+        inp = lambda gid: [x["image_id"] for x in conn.execute(
+            "SELECT image_id FROM generation_inputs WHERE generation_id = ? ORDER BY position", (gid,)).fetchall()]
+        check(g[new_a]["prompt"] == "new a sunset" and g[gen_b]["prompt"] == "b sunset", "prompt appended")
+        check(g[old_a]["prompt"] == "old a" and g[old_a]["aspect_ratio"] == "1:1", "older record untouched")
+        check(g[new_a]["aspect_ratio"] == "16:9" and g[new_a]["model"] == "gemini-3-pro-image", "only sent fields change")
+        check(inp(new_a) == [i1, i2] and inp(gen_b) == [i2, i1], f"inputs appended {inp(new_a)} {inp(gen_b)}")
+        check(g[new_a]["series_id"] == s2["id"] and g[new_a]["series_pos"] is not None, "filed with a position")
+        check(g[old_a]["series_id"] is None, "older record not filed")
+
+    r = c.post("/api/generations/batch-edit", json={
+        "imageIds": [a, b], "prompt": {"mode": "replace", "text": "same"},
+        "inputs": {"mode": "replace", "imageIds": [i3, i1]}, "status": "error", "seriesId": None}).json()
+    check(r["series"] == [s2["id"]], "unfiling reports the old series")
+    with db.get_conn() as conn:
+        rows = [dict(x) for x in conn.execute(
+            "SELECT * FROM generations WHERE id IN (?, ?)", (new_a, gen_b)).fetchall()]
+        check(all(x["prompt"] == "same" and x["status"] == "error" and x["series_id"] is None
+                  and x["series_pos"] is None for x in rows), "replace prompt, status, unfile")
+        for gid in (new_a, gen_b):
+            check([x["image_id"] for x in conn.execute(
+                "SELECT image_id FROM generation_inputs WHERE generation_id = ? ORDER BY position",
+                (gid,)).fetchall()] == [i3, i1], f"inputs replaced on {gid}")
+    check(c.post("/api/generations/batch-edit", json={"imageIds": [a], "status": "bogus"}).status_code == 400,
+          "bad status 400")
+
 print()
 if failures:
     print(f"IMPORTED CHECK FAIL ({len(failures)})")

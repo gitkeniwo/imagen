@@ -2,9 +2,9 @@
 
 from fastapi import APIRouter, HTTPException, Query
 
-from .. import providers, series_marks, series_order, storage, tagging
+from .. import imported, providers, series_marks, series_order, storage, tagging
 from ..db import GENERATION_SORT_AT, canonical_timestamp, get_conn, now_timestamp
-from ..models import ManualGenerationRequest, MarkerPatch
+from ..models import BatchImages, BatchRecordEdit, ManualGenerationRequest, MarkerPatch
 from ..timeline import MAX_IDS_LIMIT, query_timeline
 
 router = APIRouter(prefix="/api/generations", tags=["generations"])
@@ -260,6 +260,160 @@ def create_manual_generation(body: ManualGenerationRequest):
         g["inputs"] = _inputs_for(conn, gen_id)
         g["outputImage"] = _output_for(conn, g["output_image_id"])
     return g
+
+
+_BATCH_COLUMNS = {
+    "model": "model",
+    "aspectRatio": "aspect_ratio",
+    "resolution": "resolution",
+    "provider": "provider",
+    "status": "status",
+}
+
+
+def _latest_gen_ids(conn, image_ids: list[int]) -> tuple[list[int], int]:
+    """Newest record per image (as Edit record picks it) and how many of
+    the images have none."""
+    ids = list(dict.fromkeys(image_ids))
+    latest = imported.latest_records(conn, ids, _SORT_AT)
+    gen_ids = list(dict.fromkeys(latest[i] for i in ids if i in latest))
+    return gen_ids, sum(1 for i in ids if i not in latest)
+
+
+@router.post("/batch-summary")
+def batch_summary(body: BatchImages):
+    """What a batch edit of these images would touch: the newest record per
+    image, how many images have none, and per field either the one shared
+    value or ``mixed``."""
+    with get_conn() as conn:
+        gen_ids, no_record = _latest_gen_ids(conn, body.imageIds)
+        rows: list[dict] = []
+        inputs: dict[int, list[int]] = {}
+        for part in imported.chunks(gen_ids):
+            ph = ",".join("?" * len(part))
+            rows.extend(dict(r) for r in conn.execute(
+                f"""SELECT id, prompt, model, aspect_ratio, resolution, provider,
+                           status, series_id FROM generations WHERE id IN ({ph})""",
+                part,
+            ).fetchall())
+            for r in conn.execute(
+                f"""SELECT generation_id, image_id FROM generation_inputs
+                    WHERE generation_id IN ({ph}) ORDER BY generation_id, position""",
+                part,
+            ).fetchall():
+                inputs.setdefault(r["generation_id"], []).append(r["image_id"])
+    fields = {
+        "prompt": "prompt", "model": "model", "aspectRatio": "aspect_ratio",
+        "resolution": "resolution", "provider": "provider", "status": "status",
+        "seriesId": "series_id",
+    }
+    common: dict[str, dict] = {}
+    for key, col in fields.items():
+        values = {r[col] for r in rows}
+        common[key] = (
+            {"mixed": False, "value": next(iter(values))}
+            if len(values) == 1 else {"mixed": len(values) > 1, "value": None}
+        )
+    input_sets = {tuple(inputs.get(r["id"], [])) for r in rows}
+    common["inputIds"] = (
+        {"mixed": False, "value": list(next(iter(input_sets)))}
+        if len(input_sets) == 1 else {"mixed": len(input_sets) > 1, "value": []}
+    )
+    return {"records": len(rows), "noRecord": no_record, "fields": common}
+
+
+@router.post("/batch-edit")
+def batch_edit(body: BatchRecordEdit):
+    """Edit the newest record of every image in one transaction; only the
+    fields present in the body change. Images without a record are skipped.
+    Returns the touched series so the client reloads only those."""
+    from .series import _assign, require_leaf  # late import: series imports this module
+
+    sets = {k: getattr(body, k) for k in _BATCH_COLUMNS if getattr(body, k) is not None}
+    if "status" in sets and sets["status"] not in _STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {sets['status']}")
+    if "provider" in sets and providers.get(sets["provider"]) is None:
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {sets['provider']}")
+    series_set = "seriesId" in body.model_fields_set
+    with get_conn() as conn:
+        if series_set and body.seriesId is not None:
+            require_leaf(conn, body.seriesId)
+        if body.inputs:
+            missing = [i for i in body.inputs.imageIds if not storage.get_image(conn, i)]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"Image {missing[0]} does not exist.")
+        gen_ids, skipped = _latest_gen_ids(conn, body.imageIds)
+        touched: set[int] = set()
+        for part in imported.chunks(gen_ids):
+            ph = ",".join("?" * len(part))
+            touched.update(
+                r["series_id"] for r in conn.execute(
+                    f"SELECT DISTINCT series_id FROM generations "
+                    f"WHERE id IN ({ph}) AND series_id IS NOT NULL",
+                    part,
+                ).fetchall()
+            )
+            if sets:
+                cols = ", ".join(f"{_BATCH_COLUMNS[k]} = ?" for k in sets)
+                conn.execute(
+                    f"UPDATE generations SET {cols} WHERE id IN ({ph})",
+                    (*sets.values(), *part),
+                )
+            if body.prompt is not None:
+                if body.prompt.mode == "replace":
+                    conn.execute(
+                        f"UPDATE generations SET prompt = ? WHERE id IN ({ph})",
+                        (body.prompt.text, *part),
+                    )
+                elif body.prompt.text:
+                    # Append; a space joins it to a prompt that doesn't end in one.
+                    conn.execute(
+                        f"""UPDATE generations SET prompt = CASE
+                                WHEN prompt IS NULL OR prompt = '' THEN ?
+                                WHEN substr(prompt, -1) IN (' ', char(10)) THEN prompt || ?
+                                ELSE prompt || ' ' || ? END
+                            WHERE id IN ({ph})""",
+                        (body.prompt.text, body.prompt.text, body.prompt.text, *part),
+                    )
+            if body.inputs is not None:
+                new_inputs = list(dict.fromkeys(body.inputs.imageIds))
+                if body.inputs.mode == "replace":
+                    conn.execute(
+                        f"DELETE FROM generation_inputs WHERE generation_id IN ({ph})", part
+                    )
+                    conn.executemany(
+                        "INSERT INTO generation_inputs (generation_id, image_id, position) "
+                        "VALUES (?, ?, ?)",
+                        [(g, img, pos) for g in part for pos, img in enumerate(new_inputs)],
+                    )
+                else:
+                    ends = {
+                        r["generation_id"]: r["n"]
+                        for r in conn.execute(
+                            f"""SELECT generation_id, MAX(position) + 1 AS n
+                                FROM generation_inputs WHERE generation_id IN ({ph})
+                                GROUP BY generation_id""",
+                            part,
+                        ).fetchall()
+                    }
+                    rows = []
+                    for g in part:
+                        pos = ends.get(g) or 0
+                        for img in new_inputs:
+                            rows.append((g, img, pos))
+                            pos += 1
+                    # An image already among a record's inputs stays where it is.
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO generation_inputs "
+                        "(generation_id, image_id, position) VALUES (?, ?, ?)",
+                        rows,
+                    )
+            if series_set:
+                _assign(conn, body.seriesId, part, [])
+        if series_set and body.seriesId is not None:
+            touched.add(body.seriesId)
+        conn.commit()
+    return {"updated": len(gen_ids), "skipped": skipped, "series": sorted(touched)}
 
 
 @router.patch("/{gen_id}")

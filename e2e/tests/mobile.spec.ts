@@ -70,6 +70,30 @@ test("long-press a thumbnail enters multi-select", async ({ page }) => {
   await expect(selected).toHaveCount(2);
 });
 
+test("selection uses the floating bar above the tab bar; long-press a selected image opens the batch menu", async ({
+  page,
+}) => {
+  await longPress(page, await shownLibTile(page, "landscape-alps.jpg"));
+  await tap(page, await shownLibTile(page, "landscape-dunes.jpg"));
+  const bar = page.getByRole("toolbar", { name: "Apply to selected" });
+  await expect(bar).toContainText("2 selected");
+  // The section tab bar stays; the selection bar sits above it.
+  const tabs = page.getByRole("navigation", { name: "Sections" });
+  await expect(tabs).toBeVisible();
+  const barBox = (await bar.boundingBox())!;
+  const tabsBox = (await tabs.boundingBox())!;
+  expect(barBox.y + barBox.height).toBeLessThanOrEqual(tabsBox.y);
+
+  await longPress(page, await shownLibTile(page, "landscape-dunes.jpg"));
+  await expect(contextMenu(page)).toBeVisible();
+  await expect(contextMenu(page).locator(".context-preview-text strong")).toHaveText("2 selected");
+  await page.keyboard.press("Escape");
+
+  await bar.getByRole("button", { name: "Cancel" }).tap();
+  await expect(bar).toHaveCount(0);
+  await expect(page.locator(".library-grid .lib-tile.selected")).toHaveCount(0);
+});
+
 test("tap opens the viewer; no hover preview is left behind", async ({ page }) => {
   await tap(page, (await shownLibTile(page, "landscape-alps.jpg")));
   const v = page.locator(".viewer-overlay");

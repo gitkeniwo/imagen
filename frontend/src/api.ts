@@ -61,6 +61,37 @@ export interface ConvertResult {
   snapshots?: ConvertSnapshot[];
 }
 
+// Batch edit of records (newest record per image).
+export interface BatchField<T> {
+  mixed: boolean;
+  value: T | null;
+}
+export interface BatchRecordSummary {
+  records: number;
+  noRecord: number;
+  fields: {
+    prompt: BatchField<string>;
+    model: BatchField<string>;
+    aspectRatio: BatchField<string>;
+    resolution: BatchField<string>;
+    provider: BatchField<ProviderId>;
+    status: BatchField<Generation["status"]>;
+    seriesId: BatchField<number>;
+    inputIds: BatchField<number[]>;
+  };
+}
+export interface BatchRecordEdit {
+  imageIds: number[];
+  prompt?: { mode: "replace" | "append"; text: string };
+  model?: string;
+  aspectRatio?: string;
+  resolution?: string;
+  provider?: ProviderId;
+  status?: "success" | "blocked" | "error";
+  seriesId?: number | null;
+  inputs?: { mode: "replace" | "append"; imageIds: number[] };
+}
+
 export interface Generation {
   id: number;
   prompt: string;
@@ -879,6 +910,14 @@ export const api = {
   },
   async seriesPositions(generationIds: number[]): Promise<{ items: SeriesPosition[] }> {
     return handle(await fetch(`/api/generations/series-position?ids=${generationIds.join(",")}`, { cache: "no-store" }));
+  },
+  async batchRecordSummary(imageIds: number[]): Promise<BatchRecordSummary> {
+    return handle(await fetch("/api/generations/batch-summary", jsonInit("POST", { imageIds })));
+  },
+  async batchEditRecords(
+    body: BatchRecordEdit,
+  ): Promise<{ updated: number; skipped: number; series: number[] }> {
+    return handle(await fetch("/api/generations/batch-edit", jsonInit("POST", body)));
   },
   async createManualGeneration(body: ManualGenerationBody): Promise<Generation> {
     return handle(

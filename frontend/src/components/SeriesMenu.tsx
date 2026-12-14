@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import {
   api,
   type ImageSeriesEntry,
@@ -21,6 +21,44 @@ import type { ContextMenuItem, ContextMenuSeriesMarks } from "./ui/ContextMenu";
 import SeriesPicker from "./SeriesPicker";
 import { SeriesEditDialog } from "./SeriesDialogs";
 import { useToast } from "./Toast";
+
+/**
+ * Loads a series target only when its submenu opens, so a menu for a large
+ * selection opens at once (membership lookups are chunked and slow).
+ */
+function LazyTarget({
+  load,
+  render,
+  empty,
+}: {
+  load: () => Promise<SeriesTarget | null>;
+  render: (target: SeriesTarget) => ReactNode;
+  empty: string;
+}) {
+  const [state, setState] = useState<{ target: SeriesTarget | null } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    load().then(
+      (target) => alive && setState({ target }),
+      () => alive && setState({ target: null }),
+    );
+    return () => {
+      alive = false;
+    };
+    // Once per submenu opening; `load` is a fresh closure on every render.
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!state) {
+    return (
+      <div className="context-menu-loading muted small" role="status">
+        <span className="spinner" />
+      </div>
+    );
+  }
+  if (!state.target || state.target.members.length === 0) {
+    return <div className="context-menu-loading muted small">{empty}</div>;
+  }
+  return <>{render(state.target)}</>;
+}
 
 export interface SeriesTarget {
   /** What to send to assign/unassign. */
@@ -207,6 +245,26 @@ export function useSeriesActions(onChanged?: () => void) {
     [picker, store, t],
   );
 
+  /** "Add to series ›" whose target is looked up when the submenu opens. */
+  const lazyMenuItem = useCallback(
+    (load: () => Promise<SeriesTarget | null>): ContextMenuItem => ({
+      id: "series",
+      icon: "series",
+      label: t("series_add_to"),
+      submenu: {
+        kind: "custom",
+        render: (close, focus) => (
+          <LazyTarget
+            load={load}
+            empty={t("series_upload_hint")}
+            render={(target) => picker(target, close, focus)}
+          />
+        ),
+      },
+    }),
+    [picker, t],
+  );
+
   const nav = useSeriesNav();
   /**
    * series-v2 B1a: "Open “X”" for items already in a series (History,
@@ -288,5 +346,5 @@ export function useSeriesActions(onChanged?: () => void) {
     />
   ) : null;
 
-  return { menuItem, openItem, section, markRow, picker, assign, dialog };
+  return { menuItem, lazyMenuItem, openItem, section, markRow, picker, assign, dialog };
 }
