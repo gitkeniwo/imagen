@@ -1,4 +1,10 @@
-import { type CSSProperties, type MouseEvent, useState } from "react";
+import {
+  type CSSProperties,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  useRef,
+  useState,
+} from "react";
 import { api, type Tag } from "../api";
 import { useConfirm } from "./ConfirmDialog";
 import { useToast } from "./Toast";
@@ -6,6 +12,14 @@ import { useI18n } from "../i18n";
 import { IconButton } from "./ui/Button";
 import Icon from "./ui/Icon";
 import Sheet from "./ui/Sheet";
+import {
+  openContextMenuFromEvent,
+  openContextMenuFromKeyboard,
+  useContextMenu,
+} from "./ui/ContextMenu";
+
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_SLOP = 8;
 
 const COLLAPSED_KEY = "imagen-tags-collapsed";
 
@@ -41,6 +55,11 @@ export default function TagFilterRow({
   const { t } = useI18n();
   const askConfirm = useConfirm();
   const toast = useToast();
+  const { open: openMenu } = useContextMenu();
+  const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const press = useRef<{ timer: number; x: number; y: number } | null>(null);
+  const suppressClick = useRef(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -80,28 +99,128 @@ export default function TagFilterRow({
     }
   };
 
-  const chip = (tag: Tag, onClick?: () => void) => (
-    <span key={tag.id} className="tag-chip-wrap">
+  const commitRename = async (tag: Tag) => {
+    const name = draft.trim();
+    setRenamingId(null);
+    if (!name || name === tag.name) return;
+    try {
+      await api.updateTag(tag.id, { name });
+      onTagsChanged?.();
+    } catch (e) {
+      const err = e as Error & { status?: number };
+      toast(err.status === 409 ? t("tag_name_taken", { name }) : t("op_failed", { msg: err.message }));
+    }
+  };
+
+  const openTagMenu = (tag: Tag, trigger: HTMLElement, x: number, y: number) => {
+    openMenu({
+      x,
+      y,
+      trigger,
+      images: [],
+      title: tag.name,
+      ariaLabel: t("tag_menu"),
+      sections: [
+        [
+          {
+            id: "rename",
+            label: t("rename_tag"),
+            icon: "edit",
+            onSelect: () => {
+              setDraft(tag.name);
+              setRenamingId(tag.id);
+            },
+          },
+          {
+            id: "delete",
+            label: t("delete_tag"),
+            icon: "delete",
+            danger: true,
+            onSelect: () => removeTag(tag),
+          },
+        ],
+      ],
+    });
+  };
+
+  const cancelPress = () => {
+    if (press.current) window.clearTimeout(press.current.timer);
+    press.current = null;
+  };
+
+  const chip = (tag: Tag, onClick?: () => void) => {
+    if (renamingId === tag.id) {
+      return (
+        <span key={tag.id} className="tag-chip tag-chip-edit">
+          <input
+            autoFocus
+            value={draft}
+            maxLength={64}
+            aria-label={t("rename_tag")}
+            style={{ width: `${Math.max(draft.length, 4) + 1}ch` }}
+            onChange={(e) => setDraft(e.target.value)}
+            onFocus={(e) => e.currentTarget.select()}
+            onBlur={() => void commitRename(tag)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              else if (e.key === "Escape") {
+                setDraft(tag.name);
+                setRenamingId(null);
+              }
+            }}
+          />
+        </span>
+      );
+    }
+    return (
       <button
+        key={tag.id}
         className={`tag-chip${value === tag.id ? " on" : ""}`}
         style={tag.color ? ({ "--tag-color": tag.color } as CSSProperties) : undefined}
         aria-pressed={value === tag.id}
-        onClick={onClick ?? (() => onChange(value === tag.id ? null : tag.id))}
+        aria-haspopup="menu"
+        onClick={() => {
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          (onClick ?? (() => onChange(value === tag.id ? null : tag.id)))();
+        }}
+        onContextMenu={(e) =>
+          openContextMenuFromEvent(e, (trigger, x, y) => openTagMenu(tag, trigger, x, y))
+        }
+        onKeyDown={(e) => {
+          openContextMenuFromKeyboard(e, (trigger, x, y) => openTagMenu(tag, trigger, x, y));
+        }}
+        onPointerDown={(e: ReactPointerEvent<HTMLButtonElement>) => {
+          suppressClick.current = false;
+          if (e.pointerType === "mouse") return;
+          cancelPress();
+          const trigger = e.currentTarget;
+          const { clientX: x, clientY: y } = e;
+          press.current = {
+            x,
+            y,
+            timer: window.setTimeout(() => {
+              press.current = null;
+              suppressClick.current = true;
+              openTagMenu(tag, trigger, x, y);
+            }, LONG_PRESS_MS),
+          };
+        }}
+        onPointerMove={(e) => {
+          const p = press.current;
+          if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > LONG_PRESS_SLOP) cancelPress();
+        }}
+        onPointerUp={cancelPress}
+        onPointerCancel={cancelPress}
+        onPointerLeave={cancelPress}
       >
         {tag.name}
         <span className="tag-count">{tag.count}</span>
       </button>
-      <button
-        type="button"
-        className="tag-chip-del"
-        title={t("delete_tag")}
-        aria-label={`${t("delete_tag")}: ${tag.name}`}
-        onClick={() => void removeTag(tag)}
-      >
-        <Icon name="close" size="sm" />
-      </button>
-    </span>
-  );
+    );
+  };
 
   const active = tags.find((tag) => tag.id === value);
   const allChip = (
