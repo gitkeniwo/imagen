@@ -1692,8 +1692,11 @@ body.resizing-sidebar .side-panel {
 
 /* library card additions */
 .card-img-wrap { position: relative; }
-.card.selected { outline: 2px solid var(--select-ring); border-radius: var(--radius-lg); }
-.card.selected .select-check { background: var(--select-ring); border-color: var(--select-ring); }
+.card.selected { outline: 2px solid var(--ui-accent); border-radius: var(--radius-lg); }
+.card.selected .select-check { background: var(--ui-accent); border-color: var(--ui-accent); }
+/* Library tiles: a thick ring drawn inward so it reads at a glance without
+   changing the tile's size or crowding its neighbours. */
+.lib-tile.selected { outline: 4px solid var(--ui-accent); outline-offset: -4px; }
 .select-check {
   position: absolute; top: 6px; left: 6px; width: 22px; height: 22px;
   border-radius: 50%; background: rgba(0,0,0,0.62); border: 1px solid rgba(255,255,255,0.7);
