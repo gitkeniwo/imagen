@@ -16,6 +16,7 @@ import { useProviders } from "../useProviders";
 import AddHistoryModal from "../components/AddHistoryModal";
 import SearchBox from "../components/SearchBox";
 import TagFilterRow from "../components/TagFilterRow";
+import { useImageRecordActions } from "../components/ImageRecordActions";
 import { useToast } from "../components/Toast";
 import { copyText } from "../clipboard";
 import { useRemote } from "../remote";
@@ -86,6 +87,8 @@ export default function History({
   refreshKey = 0,
   live = false,
   phone = false,
+  onChanged,
+  onImportTagChange,
 }: {
   onReuse: (g: Generation) => void;
   onRerun?: (g: Generation) => void;
@@ -102,6 +105,10 @@ export default function History({
   refreshKey?: number;
   live?: boolean;
   phone?: boolean;
+  // Tells the app records/images changed (context-menu edits, conversions).
+  onChanged?: () => void;
+  // The selected tag chip, for the left panel's drag-to-import overlay.
+  onImportTagChange?: (tag: Tag | null) => void;
 }) {
   const { t, lang } = useI18n();
   const { isReady, providers } = useProviders();
@@ -111,6 +118,11 @@ export default function History({
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState<number | null>(null);
   const [kindFilter, setKindFilter] = useState<"vertex" | "manual" | null>(null);
+  useEffect(() => {
+    if (!onImportTagChange) return;
+    onImportTagChange(tags.find((tg) => tg.id === tagFilter) ?? null);
+    return () => onImportTagChange(null);
+  }, [onImportTagChange, tagFilter, tags]);
   const [onlyWithImage, setOnlyWithImage] = useState(false);
   const [resultFilter, setResultFilter] = useState<HistoryResult | null>(null);
   const [modelFilter, setModelFilter] = useState<string | null>(null);
@@ -305,6 +317,10 @@ export default function History({
   };
 
   const series = useSeriesActions(() => void refresh());
+  const records = useImageRecordActions(() => {
+    void refresh();
+    onChanged?.();
+  });
   const targetForIds = (ids: number[]) => ({
     body: { generationIds: ids },
     members: ids.map((id) => rowsById.current.get(id)?.series_id ?? null),
@@ -473,6 +489,12 @@ export default function History({
       }
     }
     const imgSeries = isOutput ? await fetchImageSeries(img.id) : [];
+    // The card's own record for its output; the newest record for an input.
+    const recordItems = records.single(
+      img,
+      (await records.load([img.id])).get(img.id),
+      isOutput ? generation : undefined,
+    );
     const seriesSection: ContextMenuSection = isOutput
       ? series.section([generation.series_id], targetFor([generation]))
       : [];
@@ -485,7 +507,7 @@ export default function History({
       sourceLabel: generation.source === "manual" ? t("imported_badge") : undefined,
       quickActions,
       seriesMarks: series.markRow(imgSeries, img.id) ?? undefined,
-      sections: [recordActions, seriesSection].filter((section) => section.length > 0),
+      sections: [recordActions, recordItems, seriesSection].filter((section) => section.length > 0),
       ariaLabel: t("image_menu"),
     });
   };
@@ -781,6 +803,7 @@ export default function History({
 
   return (
     <div ref={rootRef} className={phone ? "history-phone" : undefined}>
+      {records.dialog}
       {phone && (
         <div className="phone-head">
           <img className="phone-logo" src={appIcon} alt="" />

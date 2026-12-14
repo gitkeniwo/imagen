@@ -168,6 +168,16 @@ class GeminiKeyBody(BaseModel):
     key: str
 
 
+class ImageConvert(BaseModel):
+    imageIds: list[int]
+    to: Literal["imported", "upload"]
+
+
+class ImageConvertUndo(BaseModel):
+    # Snapshots returned by POST /api/images/convert (to = "upload").
+    snapshots: list[dict]
+
+
 class ImagePatch(BaseModel):
     starred: Optional[bool] = None
     filename: Optional[str] = None

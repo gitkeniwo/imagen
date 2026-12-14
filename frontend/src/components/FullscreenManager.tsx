@@ -122,6 +122,7 @@ export default function FullscreenManager({
               onOpenViewer={onOpenViewer}
               refreshKey={refreshKey}
               live={historyLive}
+              onChanged={onChanged}
             />
           ) : panel === "favorites" ? (
             <Favorites

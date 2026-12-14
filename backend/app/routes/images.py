@@ -1,5 +1,6 @@
 """Image upload, listing, file serving, metadata edit, delete."""
 import asyncio
+import hashlib
 import os
 import re
 import tempfile
@@ -7,13 +8,13 @@ import zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 
-from .. import storage, tagging
+from .. import imported, storage, tagging
 from ..db import GENERATION_SORT_AT, get_conn
-from ..models import ImagePatch
+from ..models import ImageConvert, ImageConvertUndo, ImagePatch
 from ..timeline import MAX_IDS_LIMIT, query_timeline
 
 router = APIRouter(prefix="/api/images", tags=["images"])
@@ -43,6 +44,151 @@ async def upload_images(files: list[UploadFile] = File(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"images": storage.public_images(out)}
+
+
+@router.post("/import")
+async def import_images(
+    files: list[UploadFile] = File(...),
+    tagId: int | None = Form(None),
+):
+    """Import files as *Imported* images (drag onto the left panel).
+
+    Each new file gets one bare manual record (empty prompt, composer
+    defaults, created now) and the optional tag. A file whose sha256 is
+    already in the library is skipped entirely: no record, no tag (a copy in
+    the bin is restored, as with a normal upload).
+    """
+    payloads = []
+    for f in files:
+        data = await f.read()
+        if data:
+            payloads.append((data, f.filename or "upload", f.content_type or "image/png"))
+
+    def _store() -> dict:
+        images, skipped = [], 0
+        with get_conn() as conn:
+            if tagId is not None and not conn.execute(
+                "SELECT 1 FROM tags WHERE id = ?", (tagId,)
+            ).fetchone():
+                raise HTTPException(status_code=404, detail="Tag not found")
+            for data, name, mime in payloads:
+                sha = hashlib.sha256(data).hexdigest()
+                if conn.execute(
+                    "SELECT 1 FROM images WHERE sha256 = ?", (sha,)
+                ).fetchone():
+                    storage.store_image(conn, data, name, mime, source="upload")
+                    skipped += 1
+                    continue
+                row = storage.store_image(conn, data, name, mime, source="upload")
+                imported.create_bare_record(conn, row["id"])
+                if tagId is not None:
+                    tagging.apply_tags(conn, [row["id"]], [tagId])
+                images.append(storage.get_image(conn, row["id"]))
+            conn.commit()
+            tagging.attach_tags(conn, images)
+        return {"imported": len(images), "skipped": skipped,
+                "images": storage.public_images(images)}
+
+    try:
+        return await asyncio.to_thread(_store)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/records")
+def image_records(ids: str = Query("")):
+    """Per image: ``kind`` = ``none`` (no record) | ``imported`` (manual
+    records only) | ``app`` (any non-manual record), and ``latest`` = the
+    newest record id (History order), for context menus and the viewer."""
+    try:
+        id_list = list(dict.fromkeys(int(x) for x in ids.split(",") if x.strip()))[:MAX_IDS_LIMIT]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid ids")
+    items = []
+    with get_conn() as conn:
+        kinds = imported.record_kinds(conn, id_list)
+        latest: dict[int, int] = {}
+        if id_list:
+            ph = ",".join("?" * len(id_list))
+            for r in conn.execute(
+                f"""SELECT output_image_id AS img, id FROM (
+                        SELECT output_image_id, id, ROW_NUMBER() OVER (
+                            PARTITION BY output_image_id
+                            ORDER BY {GENERATION_SORT_AT} DESC, id DESC) AS rn
+                        FROM generations
+                        WHERE output_image_id IN ({ph}) AND status != 'note')
+                    WHERE rn = 1""",
+                id_list,
+            ).fetchall():
+                latest[r["img"]] = r["id"]
+    for image_id in id_list:
+        k = kinds.get(image_id)
+        kind = "none" if not k else ("imported" if k["manual"] == k["total"] else "app")
+        items.append({"id": image_id, "kind": kind, "latest": latest.get(image_id)})
+    return {"items": items}
+
+
+@router.post("/convert")
+def convert_images(body: ImageConvert):
+    """Convert images between Uploaded and Imported in one transaction.
+
+    - ``to="imported"``: images with no record at all (uploads and orphan
+      outputs) get one bare manual record each; others are skipped.
+    - ``to="upload"``: images whose records are all manual lose them and
+      become uploads; the response carries ``snapshots`` for
+      ``/convert/undo``. In-app images (any non-manual record) and images
+      without records are skipped.
+    """
+    ids = list(dict.fromkeys(body.imageIds))
+    converted = 0
+    skipped = {"missing": 0, "has_records": 0, "in_app": 0, "no_records": 0}
+    snapshots = []
+    with get_conn() as conn:
+        live = {
+            r["id"]
+            for r in conn.execute(
+                f"SELECT id FROM images WHERE id IN ({','.join('?' * len(ids))})", ids
+            ).fetchall()
+        } if ids else set()
+        kinds = imported.record_kinds(conn, ids)
+        for image_id in ids:
+            if image_id not in live:
+                skipped["missing"] += 1
+                continue
+            k = kinds.get(image_id)
+            if body.to == "imported":
+                if k:
+                    skipped["has_records"] += 1
+                    continue
+                imported.create_bare_record(conn, image_id)
+            else:
+                if not k:
+                    skipped["no_records"] += 1
+                    continue
+                if k["manual"] != k["total"]:
+                    skipped["in_app"] += 1
+                    continue
+                snapshots.append(imported.remove_manual_records(conn, image_id))
+            converted += 1
+        conn.commit()
+    out = {"converted": converted, "skipped": skipped}
+    if body.to == "upload":
+        out["snapshots"] = snapshots
+    return out
+
+
+@router.post("/convert/undo")
+def undo_convert(body: ImageConvertUndo):
+    """Rebuild the records a ``to="upload"`` conversion removed."""
+    restored = 0
+    with get_conn() as conn:
+        for snap in body.snapshots:
+            try:
+                restored += imported.restore_snapshot(conn, snap)
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid snapshot")
+        conn.commit()
+    return {"restored": restored}
 
 
 def _library_where(

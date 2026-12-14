@@ -5,7 +5,7 @@ import { api, ImageRow, imgThumbUrl } from "../api";
 import { useI18n } from "../i18n";
 import Icon from "./ui/Icon";
 import { peekProps } from "./HoverPeek";
-import { isRefDrag, readImageDrag } from "../imageDrag";
+import { isImageDrag, isRefDrag, readImageDrag } from "../imageDrag";
 import { Button, IconButton } from "./ui/Button";
 import Menu from "./ui/Menu";
 import { displayName } from "../displayName";
@@ -190,34 +190,61 @@ export default function ReferenceTray({
   // else is cancelled (App's guard), so the webview never navigates to the file.
   // Every element fires its own dragenter/dragleave, so a counter tracks
   // whether the drag is still inside the window.
+  // Files from outside only raise it while the pointer is over the right
+  // panel (`.main-col`): the left panel takes file drops itself (import as
+  // Imported). Library rows (IMAGE_MIME) raise it anywhere, as before.
   const [hole, setHole] = useState<{ rect: DOMRect; radius: string } | null>(null);
+  const holeRef = useRef(false);
   const dragCounter = useRef(0);
 
   useEffect(() => {
     if (!dropTarget) return;
+    const show = (on: boolean) => {
+      if (holeRef.current === on) return;
+      holeRef.current = on;
+      const el = dropTarget.current;
+      if (!on || !el) {
+        holeRef.current = false;
+        setHole(null);
+        return;
+      }
+      el.scrollIntoView({ block: "nearest" });
+      setHole({ rect: el.getBoundingClientRect(), radius: getComputedStyle(el).borderRadius });
+    };
+    // Files: only inside the right panel (no panel = phone: anywhere).
+    const fileInRightPanel = (e: DragEvent) => {
+      const area = dropTarget.current?.closest(".main-col");
+      if (!area) return true;
+      const r = area.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
     const reset = () => {
       dragCounter.current = 0;
-      setHole(null);
+      show(false);
     };
     const onEnter = (e: DragEvent) => {
       if (!isRefDrag(e.dataTransfer)) return;
       dragCounter.current++;
-      const el = dropTarget.current;
-      if (dragCounter.current !== 1 || !el) return;
-      el.scrollIntoView({ block: "nearest" });
-      setHole({ rect: el.getBoundingClientRect(), radius: getComputedStyle(el).borderRadius });
+      if (dragCounter.current !== 1) return;
+      if (isImageDrag(e.dataTransfer) || fileInRightPanel(e)) show(true);
+    };
+    const onOver = (e: DragEvent) => {
+      if (!isRefDrag(e.dataTransfer) || isImageDrag(e.dataTransfer)) return;
+      show(fileInRightPanel(e));
     };
     const onLeave = () => {
       dragCounter.current = Math.max(0, dragCounter.current - 1);
-      if (dragCounter.current === 0) setHole(null);
+      if (dragCounter.current === 0) show(false);
     };
     window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragover", onOver);
     window.addEventListener("dragleave", onLeave);
     window.addEventListener("drop", reset);
     window.addEventListener("dragend", reset);
     window.addEventListener("resize", reset);
     return () => {
       window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragover", onOver);
       window.removeEventListener("dragleave", onLeave);
       window.removeEventListener("drop", reset);
       window.removeEventListener("dragend", reset);
@@ -251,6 +278,7 @@ export default function ReferenceTray({
           onDrop={(e) => {
             e.preventDefault();
             dragCounter.current = 0;
+            holeRef.current = false;
             setHole(null);
             addDropped(e.dataTransfer);
           }}

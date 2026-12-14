@@ -13,6 +13,7 @@ import { copyImageToClipboard } from "../clipboard";
 import { useI18n } from "../i18n";
 import SearchBox from "../components/SearchBox";
 import TagFilterRow from "../components/TagFilterRow";
+import { useImageRecordActions } from "../components/ImageRecordActions";
 import { useToast } from "../components/Toast";
 import { useConfirm } from "../components/ConfirmDialog";
 import { useRemote } from "../remote";
@@ -78,6 +79,7 @@ export default function Library({
   onChanged,
   phone = false,
   onSelectModeChange,
+  onImportTagChange,
   addManyToTray,
   trayIds = [],
   onRemoveFromTray,
@@ -112,6 +114,8 @@ export default function Library({
   phone?: boolean;
   // Lets the phone shell hide the tab bar while a selection is active.
   onSelectModeChange?: (on: boolean) => void;
+  // The selected tag chip, for the left panel's drag-to-import overlay.
+  onImportTagChange?: (tag: Tag | null) => void;
 }) {
   const { t, lang } = useI18n();
   const toast = useToast();
@@ -124,6 +128,11 @@ export default function Library({
   const [searchOpen, setSearchOpen] = useState(false);
   const [tagFilter, setTagFilter] = useState<number | null>(null);
   const [starredOnly, setStarredOnly] = useState(false);
+  useEffect(() => {
+    if (!onImportTagChange) return;
+    onImportTagChange(tags.find((tg) => tg.id === tagFilter) ?? null);
+    return () => onImportTagChange(null);
+  }, [onImportTagChange, tagFilter, tags]);
   const [query, setQuery] = useState("");
   const [added, setAdded] = useState<number | null>(null);
   const [columns, setColumns] = useState(initialGridColumns);
@@ -633,6 +642,7 @@ export default function Library({
   // Library images are filed by the generation that produced them; uploads
   // with no generation cannot join a series.
   const series = useSeriesActions(() => onChanged?.());
+  const records = useImageRecordActions(() => changed());
   const [batchSeriesOpen, setBatchSeriesOpen] = useState(false);
   const [batchTarget, setBatchTarget] = useState<SeriesTarget | null>(null);
   const seriesTargetFor = async (ids: number[]): Promise<SeriesTarget | null> => {
@@ -669,7 +679,11 @@ export default function Library({
       }
       const images = known.length ? known : [img];
       const count = idList.length;
-      const seriesTarget = await seriesTargetFor(idList);
+      const [seriesTarget, recordInfos] = await Promise.all([
+        seriesTargetFor(idList),
+        picker ? Promise.resolve(new Map()) : records.load(idList),
+      ]);
+      const convertItems = records.batch(idList, recordInfos);
       const folders: ContextMenuSection[] = [
         [
           {
@@ -690,6 +704,7 @@ export default function Library({
           },
           series.menuItem(seriesTarget),
         ],
+        ...(convertItems.length ? [convertItems] : []),
         [
           {
             icon: "delete",
@@ -758,6 +773,9 @@ export default function Library({
     ];
     const seriesTarget = img.source === "generated" ? await seriesTargetFor([img.id]) : null;
     const imgSeries = !picker ? await fetchImageSeries(img.id) : [];
+    const recordItems = !picker
+      ? records.single(img, (await records.load([img.id])).get(img.id))
+      : [];
     const sections: ContextMenuSection[] = [
       [
         {
@@ -778,6 +796,7 @@ export default function Library({
             )
           : []),
       ],
+      ...(recordItems.length ? [recordItems] : []),
       ...(!picker
         ? [
             [
@@ -1000,6 +1019,7 @@ export default function Library({
       className={`panel library-panel${compact ? " compact" : ""}${phone ? " phone-panel-inner" : ""}`}
       onKeyDown={onPanelKeyDown}
     >
+      {records.dialog}
       {phone && (
         selectMode ? (
           <div className="phone-head phone-selhead">

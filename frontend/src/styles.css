@@ -936,6 +936,17 @@ body.resizing-sidebar .side-panel {
   background: var(--panel); color: var(--accent); font-weight: 600;
   box-shadow: var(--shadow-lg); pointer-events: none;
 }
+/* Left panel: files dragged in from outside import as Imported. */
+.side-import-drop {
+  position: absolute; inset: 0; z-index: 60;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--space-2); padding: var(--space-4); text-align: center;
+  border: 2px dashed var(--accent); border-radius: inherit;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+.side-import-hint { color: var(--muted); font-size: var(--fs-sm); }
 
 /* Segmented control: a tinted track with the selected option raised. */
 .seg {

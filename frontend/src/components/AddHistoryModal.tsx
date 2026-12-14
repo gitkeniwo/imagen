@@ -56,12 +56,15 @@ function toLocalInputValue(iso: string): string {
 export default function AddHistoryModal({
   existing,
   duplicate,
+  initialOutput,
   onClose,
   onSaved,
   aboveViewer = false,
 }: {
   existing?: Generation;
   duplicate?: Generation;
+  /** New record only: pre-fill the output image ("Create record…"). */
+  initialOutput?: ImageRow;
   onClose: () => void;
   onSaved: () => void;
   /** Render above the image viewer when opened from its metadata panel. */
@@ -99,13 +102,13 @@ export default function AddHistoryModal({
   // instead of being carried over. Tags are kept: a replacement output usually
   // shares the same tags, so re-picking them each time is just busywork.
   const [outputImages, setOutputImages] = useState<ImageRow[]>(
-    duplicate ? [] : src?.outputImage ? [src.outputImage] : [],
+    duplicate ? [] : src?.outputImage ? [src.outputImage] : initialOutput ? [initialOutput] : [],
   );
   const [outputNote, setOutputNote] = useState(
-    duplicate ? "" : src?.outputImage?.note ?? "",
+    duplicate ? "" : (src?.outputImage ?? initialOutput)?.note ?? "",
   );
   const [outputTagIds, setOutputTagIds] = useState<number[]>(
-    (src?.outputImage?.tags ?? []).map((tg) => tg.id),
+    ((src?.outputImage ?? initialOutput)?.tags ?? []).map((tg) => tg.id),
   );
   const [seriesId, setSeriesId] = useState<number | null>(src?.series_id ?? null);
   const [seriesTouched, setSeriesTouched] = useState(false);

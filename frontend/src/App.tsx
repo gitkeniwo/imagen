@@ -19,8 +19,10 @@ import {
   ProviderId,
   providerOf,
   QueueTask,
+  type Tag,
   TaskSpec,
 } from "./api";
+import { useSideImportDrop } from "./components/SideImportDrop";
 import type { ComposerDraft } from "./composerDraft";
 import { fitSettings, useProviders } from "./useProviders";
 import { useI18n } from "./i18n";
@@ -263,6 +265,9 @@ export default function App() {
     [],
   );
   const bumpData = useCallback(() => setDataVersion((v) => v + 1), []);
+  // Left panel drag-to-import: the visible page reports its selected tag.
+  const [importTag, setImportTag] = useState<Tag | null>(null);
+  const sideImport = useSideImportDrop({ tag: importTag, onImported: bumpData });
   const trayIds = useMemo(() => tray.map((img) => img.id), [tray]);
   const removeFromTrayRow = useCallback(
     (img: ImageRow) => removeFromTray(img.id),
@@ -1015,7 +1020,8 @@ export default function App() {
         ref={workspaceRef}
         style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
       >
-        <aside className="side-panel">
+        <aside className="side-panel" {...sideImport.handlers}>
+          {sideImport.overlay}
           <div className="side-tabs-row">
             <div className="side-brand">
               <img className="brand-icon" src={appIcon} alt="" />
@@ -1060,6 +1066,7 @@ export default function App() {
                 refreshKey={completedRefreshKey}
                 onOpenViewer={openViewer}
                 onChanged={bumpData}
+                onImportTagChange={setImportTag}
               />
             ) : sidebarPanel === "history" ? (
               <History
@@ -1072,6 +1079,8 @@ export default function App() {
                 refreshKey={completedRefreshKey}
                 onOpenViewer={openViewer}
                 live={runningCount > 0}
+                onChanged={bumpData}
+                onImportTagChange={setImportTag}
               />
             ) : sidebarPanel === "favorites" ? (
               <Favorites
@@ -1295,6 +1304,7 @@ export default function App() {
                     refreshKey={completedRefreshKey}
                     onOpenViewer={openViewer}
                     live={runningCount > 0}
+                    onChanged={bumpData}
                   />
                 </div>
               </section>
