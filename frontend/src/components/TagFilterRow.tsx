@@ -112,6 +112,16 @@ export default function TagFilterRow({
     }
   };
 
+  const createTag = async (name: string) => {
+    try {
+      await api.createTag(name);
+      onTagsChanged?.();
+    } catch (e) {
+      const err = e as Error & { status?: number };
+      toast(err.status === 409 ? t("tag_name_taken", { name }) : t("op_failed", { msg: err.message }));
+    }
+  };
+
   const openTagMenu = (tag: Tag, trigger: HTMLElement, x: number, y: number) => {
     openMenu({
       x,
@@ -140,6 +150,13 @@ export default function TagFilterRow({
           },
         ],
       ],
+      // Same new-tag row as the image menu's Tags submenu, for creating a tag
+      // without first opening an image.
+      create: {
+        label: t("new_tag_placeholder"),
+        placeholder: t("new_tag_placeholder"),
+        onCreate: (name) => createTag(name),
+      },
     });
   };
 

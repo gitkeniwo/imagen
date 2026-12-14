@@ -48,6 +48,14 @@ export interface ContextMenuTagSubmenu {
   onCreate?: (name: string) => void | Promise<void>;
 }
 
+/** Dashed "New tag…" row pinned to the bottom of a menu (the same row the tag
+ *  submenu uses). Click it to type a name; Enter creates the tag. */
+export interface ContextMenuCreateRow {
+  label: string;
+  placeholder?: string;
+  onCreate: (name: string) => void | Promise<void>;
+}
+
 export interface ContextMenuListSubmenu {
   kind: "items";
   items: ContextMenuItem[];
@@ -104,6 +112,8 @@ export interface ContextMenuConfig {
   quickActions?: ContextMenuQuickAction[];
   seriesMarks?: ContextMenuSeriesMarks;
   sections: ContextMenuSection[];
+  /** New-tag row under the last section. */
+  create?: ContextMenuCreateRow;
   ariaLabel?: string;
 }
 
@@ -693,6 +703,23 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
                 })}
               </Fragment>
             ))}
+            {menu.create && (
+              <TagCreateRow
+                label={menu.create.label}
+                placeholder={menu.create.placeholder}
+                creating={creatingTag}
+                value={newTagName}
+                setValue={setNewTagName}
+                startCreating={() => setCreatingTag(true)}
+                finishCreating={() => {
+                  const name = newTagName.trim();
+                  if (!name) return;
+                  const onCreate = menu.create!.onCreate;
+                  close(false);
+                  run(() => onCreate(name));
+                }}
+              />
+            )}
           </div>
 
           {submenu && (
@@ -826,37 +853,73 @@ function TagSubmenu({
       {submenu.options.length === 0 && (
         <span className="context-tag-empty">{t("no_tags")}</span>
       )}
-      {submenu.onCreate && creating ? (
-        <div className="context-tag-create-row">
-          <Icon name="add" size="sm" />
-          <input
-            autoFocus
-            value={value}
-            placeholder={submenu.createPlaceholder}
-            aria-label={submenu.createPlaceholder}
-            onChange={(event) => setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                finishCreating();
-              }
-            }}
-          />
-        </div>
-      ) : submenu.onCreate ? (
-        <button
-          type="button"
-          role="menuitem"
-          tabIndex={-1}
-          data-context-focus
-          className="context-tag-create"
-          onClick={startCreating}
-        >
-          <Icon name="add" size="sm" />
-          <span>{submenu.createLabel}</span>
-        </button>
-      ) : null}
+      {submenu.onCreate && (
+        <TagCreateRow
+          label={submenu.createLabel ?? ""}
+          placeholder={submenu.createPlaceholder}
+          creating={creating}
+          value={value}
+          setValue={setValue}
+          startCreating={startCreating}
+          finishCreating={finishCreating}
+        />
+      )}
     </>
+  );
+}
+
+// The dashed "+ label" row shared by the tag submenu and any menu with a
+// `create` block. Click opens the input inside the same dashed box; Enter
+// submits, Escape is left to the menu itself.
+function TagCreateRow({
+  label,
+  placeholder,
+  creating,
+  value,
+  setValue,
+  startCreating,
+  finishCreating,
+}: {
+  label: string;
+  placeholder?: string;
+  creating: boolean;
+  value: string;
+  setValue: (value: string) => void;
+  startCreating: () => void;
+  finishCreating: () => void;
+}) {
+  if (!creating) {
+    return (
+      <button
+        type="button"
+        role="menuitem"
+        tabIndex={-1}
+        data-context-focus
+        className="context-tag-create"
+        onClick={startCreating}
+      >
+        <Icon name="add" size="sm" />
+        <span>{label}</span>
+      </button>
+    );
+  }
+  return (
+    <div className="context-tag-create-row">
+      <Icon name="add" size="sm" />
+      <input
+        autoFocus
+        value={value}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            finishCreating();
+          }
+        }}
+      />
+    </div>
   );
 }
