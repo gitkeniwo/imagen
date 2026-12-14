@@ -208,7 +208,6 @@ export default function App() {
   const [morePage, setMorePage] = useState<MorePage | null>(null);
   // Library's select mode is internal; the phone shell hides the tab bar while
   // it is on so Library can show the floating selection capsule instead.
-  const [phoneSelecting, setPhoneSelecting] = useState(false);
   // Image viewer (lightbox) + a bump counter to refresh data after tag edits.
   const [viewer, setViewer] = useState<{
     image: ImageRow;
@@ -1281,7 +1280,6 @@ export default function App() {
                     onRemoveFromTray={removeFromTrayRow}
                     compact
                     phone
-                    onSelectModeChange={setPhoneSelecting}
                     refreshKey={completedRefreshKey}
                     onOpenViewer={openViewer}
                     onChanged={bumpData}
@@ -1424,13 +1422,12 @@ export default function App() {
             </div>
           </div>
 
-          {!phoneSelecting && (
-            <PhoneTabBar
-              value={phoneTab}
-              onChange={changePhoneTab}
-              badge={phoneActiveCount}
-            />
-          )}
+          {/* Stays visible in selection: the floating selection bar sits above it. */}
+          <PhoneTabBar
+            value={phoneTab}
+            onChange={changePhoneTab}
+            badge={phoneActiveCount}
+          />
         </div>
       )}
 

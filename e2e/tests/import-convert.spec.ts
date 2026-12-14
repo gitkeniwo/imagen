@@ -158,6 +158,8 @@ test("batch menu converts the selection", async ({ page }) => {
   const b = await imageByName(page, "texture-confetti.webp");
   await page.getByRole("button", { name: "Select", exact: true }).click();
   await (await shownLibTile(page, "texture-terrazzo.png")).click();
+  await (await shownLibTile(page, "texture-confetti.webp")).click();
+  // Right-click a selected tile: the batch menu (Finder).
   await rightClick(await shownLibTile(page, "texture-confetti.webp"));
   await contextMenu(page).getByRole("menuitem", { name: "Convert to Imported" }).click();
   await expect(toasts(page)).toContainText("Converted 2 to Imported.");

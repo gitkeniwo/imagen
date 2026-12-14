@@ -14,6 +14,7 @@ import { useI18n } from "../i18n";
 import SearchBox from "../components/SearchBox";
 import TagFilterRow from "../components/TagFilterRow";
 import { useImageRecordActions } from "../components/ImageRecordActions";
+import BatchRecordModal from "../components/BatchRecordModal";
 import { useToast } from "../components/Toast";
 import { useConfirm } from "../components/ConfirmDialog";
 import { useRemote } from "../remote";
@@ -22,6 +23,7 @@ import Icon from "../components/ui/Icon";
 import Sheet from "../components/ui/Sheet";
 import { Button, IconButton } from "../components/ui/Button";
 import {
+  type ContextMenuItem,
   type ContextMenuSection,
   type ContextMenuQuickAction,
   type ContextMenuTagSubmenu,
@@ -143,6 +145,10 @@ export default function Library({
   const [draft, setDraft] = useState("");
   // Phone only: tag batch actions live in a bottom sheet.
   const [batchSheet, setBatchSheet] = useState(false);
+  // Desktop: the floating bar's tag popover.
+  const [tagsOpen, setTagsOpen] = useState(false);
+  // Batch record editor for these image ids.
+  const [batchEditIds, setBatchEditIds] = useState<number[] | null>(null);
   // Timeline data is shared by the scrubber, position line and jump dialog.
   const [timelineTick, setTimelineTick] = useState(0);
   const [jumpOpen, setJumpOpen] = useState(false);
@@ -362,20 +368,25 @@ export default function Library({
       longPressed.current = false;
       return;
     }
+    // Desktop implicit multi-select (Finder): Cmd/Ctrl toggles one image,
+    // Shift adds the range from the anchor; neither enters selection mode.
+    if (!phone && !picker && (event?.metaKey || event?.ctrlKey)) {
+      toggleSelect(img.id);
+      lastClickIndex.current = index;
+      return;
+    }
     if (!phone && !picker && event?.shiftKey) {
-      if (!selectMode) {
-        setSelectMode(true);
-        setSelected(new Set([img.id]));
-        setBatchMode(null);
-      } else if (lastClickIndex.current !== null) {
-        selectRange(index);
-      } else toggleSelect(img.id);
+      if (lastClickIndex.current !== null) void selectRange(index);
+      else toggleSelect(img.id);
       lastClickIndex.current = index;
       return;
     }
     if (selectMode) {
       toggleSelect(img.id);
       lastClickIndex.current = index;
+    } else if (!phone && !picker && selected.size > 0) {
+      // A plain click with a selection only clears it.
+      clearSelection();
     } else if (picker && phone) togglePick(img);
     else openInViewer(img, index);
   };
@@ -413,11 +424,19 @@ export default function Library({
   };
 
   const startLongPress = (e: PointerEvent, img: ImageRow) => {
-    if (!phone || selectMode || e.pointerType === "mouse") return;
-    pressStart.current = { x: e.clientX, y: e.clientY };
+    if (!phone || e.pointerType === "mouse") return;
+    // In selection mode only a selected image long-presses (batch menu).
+    if (selectMode && !selected.has(img.id)) return;
+    const trigger = e.currentTarget as HTMLElement;
+    const at = { x: e.clientX, y: e.clientY };
+    pressStart.current = at;
     pressTimer.current = window.setTimeout(() => {
       pressTimer.current = null;
       longPressed.current = true;
+      if (selectMode) {
+        openBatchMenu(img, trigger, at.x, at.y);
+        return;
+      }
       setSelectMode(true);
       setSelected(new Set([img.id]));
     }, 450);
@@ -436,7 +455,16 @@ export default function Library({
     setSelected(new Set());
     setBatchMode(null);
     setBatchSheet(false);
+    setTagsOpen(false);
     lastClickIndex.current = null;
+  };
+  // Implicit selection (no mode) ends the same way.
+  const clearSelection = stopSelect;
+  // Batch tags: a popover on the floating bar (desktop), a sheet on the phone.
+  const openTagEditor = () => {
+    setBatchMode("add");
+    if (phone) setBatchSheet(true);
+    else setTagsOpen(true);
   };
 
   const pickIndex = (id: number) => picker?.pickedIds.indexOf(id) ?? -1;
@@ -662,33 +690,23 @@ export default function Library({
     }
   };
 
-  const openImageMenu = async (img: ImageRow, index: number, trigger: HTMLElement, x: number, y: number) => {
-    if (selectMode) {
-      let ids = selected;
-      if (!ids.has(img.id)) {
-        ids = new Set(ids);
-        ids.add(img.id);
-        setSelected(ids);
-      }
-      const idList = [...ids];
-      let known = knownRows(idList);
-      try {
-        known = await rowsFor(idList);
-      } catch {
-        // fall back to the rows we already have
-      }
-      const images = known.length ? known : [img];
-      const count = idList.length;
-      const seriesTarget = await seriesTargetFor(idList);
-      const convertItems = picker ? [] : records.batch(idList);
-      const folders: ContextMenuSection[] = [
-        [
-          {
-            icon: "download",
-            label: t("batch_download"),
-            hint: ".zip",
-            onSelect: () => downloadSelected(idList),
-          },
+  // Batch menu for the selection. Opens at once: nothing is awaited. Counts
+  // that need a lookup (series membership, tags of unloaded rows) are fetched
+  // when their submenu or popover opens instead.
+  const openBatchMenu = (img: ImageRow, trigger: HTMLElement, x: number, y: number) => {
+    let ids = selected;
+    if (!ids.has(img.id)) {
+      ids = new Set(ids);
+      ids.add(img.id);
+      setSelected(ids);
+    }
+    const idList = [...ids];
+    const known = knownRows(idList);
+    const images = known.length ? known : [img];
+    const count = idList.length;
+    const allKnown = known.length === count;
+    const tagItems: ContextMenuItem[] = allKnown
+      ? [
           {
             icon: "tag",
             label: t("batch_add_tag"),
@@ -699,30 +717,67 @@ export default function Library({
             label: t("batch_remove_tag"),
             submenu: batchTagSubmenu(idList, images, "remove"),
           },
-          series.menuItem(seriesTarget),
-        ],
-        ...(convertItems.length ? [convertItems] : []),
-        [
+        ]
+      : [
           {
-            icon: "delete",
-            label: t("move_to_bin"),
-            danger: true,
-            hint: count,
-            onSelect: () => removeMany(idList),
+            icon: "tag",
+            label: t("tags_label"),
+            onSelect: () => openTagEditor(),
           },
-        ],
-      ];
-      openContextMenu({
-        x,
-        y,
-        trigger,
-        images,
-        title: t("picker_selected_n", { n: count }),
-        subtitle: t("batch_actions"),
-        sections: folders,
-        ariaLabel: t("batch_actions"),
-      });
+        ];
+    const folders: ContextMenuSection[] = [
+      [
+        {
+          icon: "download",
+          label: t("batch_download"),
+          hint: ".zip",
+          onSelect: () => downloadSelected(idList),
+        },
+        ...tagItems,
+        series.lazyMenuItem(() => seriesTargetFor(idList)),
+      ],
+      ...(!picker
+        ? [[
+            {
+              icon: "edit" as const,
+              label: t("batch_edit_record"),
+              onSelect: () => setBatchEditIds(idList),
+            },
+            ...records.batch(idList),
+          ]]
+        : []),
+      [
+        {
+          icon: "delete",
+          label: t("move_to_bin"),
+          danger: true,
+          hint: count,
+          onSelect: () => removeMany(idList),
+        },
+      ],
+    ];
+    openContextMenu({
+      x,
+      y,
+      trigger,
+      images: images.slice(0, 3),
+      title: t("picker_selected_n", { n: count }),
+      subtitle: t("batch_actions"),
+      sections: folders,
+      ariaLabel: t("batch_actions"),
+    });
+  };
+
+  const openImageMenu = async (img: ImageRow, index: number, trigger: HTMLElement, x: number, y: number) => {
+    // Finder: right-click a selected image → the selection's menu; an
+    // unselected one becomes the only selection and gets its own menu.
+    if (selected.has(img.id)) {
+      openBatchMenu(img, trigger, x, y);
       return;
+    }
+    if (selected.size > 0) {
+      setSelected(new Set([img.id]));
+      lastClickIndex.current = index;
     }
 
     const hasTags = (img.tags ?? []).length;
@@ -998,11 +1053,23 @@ export default function Library({
   // Scoped to the Library panel: Home / End never leak to the rest of the app,
   // and text fields keep their own caret behaviour.
   const onPanelKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.defaultPrevented) return;
     const target = event.target as HTMLElement;
     if (target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) {
       return;
     }
+    // Cmd/Ctrl+A selects the whole result (ids only); Esc clears.
+    if (!phone && !picker && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      void selectAllResults();
+      return;
+    }
+    if (event.key === "Escape" && (selected.size > 0 || selectMode)) {
+      event.preventDefault();
+      stopSelect();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === "Home") {
       event.preventDefault();
       grid.scrollToTop();
@@ -1013,29 +1080,160 @@ export default function Library({
     }
   };
 
+  // Floating selection bar: desktop whenever something is selected (or in
+  // selection mode), phone in selection mode. It floats over the grid's
+  // bottom edge; the grid gets matching bottom padding (`has-selbar`).
+  const barVisible = phone ? selectMode : selectMode || selected.size > 0;
+  const none = selected.size === 0;
+  const tagEditor = (
+    <div className="selbar-tags">
+      <Segmented
+        dense
+        value={batchMode ?? "add"}
+        onChange={(m) => setBatchMode(m)}
+        options={[
+          { value: "add" as const, label: t("batch_add_tag"), icon: "tag" },
+          { value: "remove" as const, label: t("batch_remove_tag"), icon: "untag" },
+        ]}
+      />
+      <div className="tag-chip-row">
+        {batchChips.length === 0 && (
+          <span className="muted small">
+            {t(batchMode === "remove" ? "no_tags_on_selected" : "no_tags")}
+          </span>
+        )}
+        {batchChips.map(({ tag, n }) => (
+          <button key={tag.id} type="button" className="tag-chip" onClick={() => applyBatch(tag.id)}>
+            <Icon name={batchMode === "remove" ? "remove" : "add"} size="sm" /> {tag.name}
+            <span className="tag-count">{n}</span>
+          </button>
+        ))}
+      </div>
+      {batchMode !== "remove" && (
+        <div className="tag-create">
+          <input
+            value={draft}
+            placeholder={t("new_tag_placeholder")}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void createAndApply();
+              }
+            }}
+          />
+          <button type="button" onClick={createAndApply} disabled={!draft.trim()}>
+            {t("create")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+  const selectionBar = barVisible ? (
+    <div className={`selbar-anchor${phone ? " phone" : ""}`}>
+      <div className="selbar" role="toolbar" aria-label={t("apply_to_selected")}>
+        <span className="selbar-count">{t("selected_n", { n: selected.size })}</span>
+        <Button size="sm" variant="ghost" disabled={total === 0 || allSelected} onClick={selectAllResults}>
+          {t("select_all_results")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={stopSelect}>
+          {t("cancel")}
+        </Button>
+        <span className="selbar-sep" aria-hidden="true" />
+        <IconButton
+          size="md"
+          icon="addToRefs"
+          label={t("batch_add_ref")}
+          disabled={none}
+          onClick={useSelectedAsRefs}
+        />
+        {phone ? (
+          <IconButton size="md" icon="tag" label={t("tags_label")} disabled={none} onClick={openTagEditor} />
+        ) : (
+          <Popover
+            fixed
+            align="start"
+            open={tagsOpen && !none}
+            onClose={() => setTagsOpen(false)}
+            panelClassName="selbar-popover"
+            panelProps={{ role: "dialog", "aria-label": t("tags_label") }}
+            trigger={
+              <IconButton
+                size="md"
+                icon="tag"
+                label={t("tags_label")}
+                aria-expanded={tagsOpen}
+                disabled={none}
+                onClick={() => (tagsOpen ? setTagsOpen(false) : openTagEditor())}
+              />
+            }
+          >
+            {tagEditor}
+          </Popover>
+        )}
+        {!phone && (
+          <Popover
+            fixed
+            align="start"
+            open={batchSeriesOpen && !!batchTarget}
+            onClose={() => setBatchSeriesOpen(false)}
+            panelClassName="series-popover"
+            panelProps={{ role: "dialog", "aria-label": t("series_add_to") }}
+            trigger={
+              <IconButton
+                size="md"
+                icon="series"
+                label={t("series_add_to_ellipsis")}
+                aria-expanded={batchSeriesOpen}
+                disabled={none}
+                onClick={async () => {
+                  if (batchSeriesOpen) {
+                    setBatchSeriesOpen(false);
+                    return;
+                  }
+                  const target = await seriesTargetFor([...selected]);
+                  if (!target) {
+                    toast(t("series_upload_hint"));
+                    return;
+                  }
+                  setBatchTarget(target);
+                  setBatchSeriesOpen(true);
+                }}
+              />
+            }
+          >
+            {batchTarget && series.picker(batchTarget, () => setBatchSeriesOpen(false), true)}
+          </Popover>
+        )}
+        <IconButton
+          size="md"
+          icon="download"
+          label={t("batch_download")}
+          disabled={none}
+          onClick={() => downloadSelected()}
+        />
+        {!picker && (
+          <IconButton
+            size="md"
+            icon="edit"
+            label={t("batch_edit_record")}
+            disabled={none}
+            onClick={() => setBatchEditIds([...selected])}
+          />
+        )}
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div
-      className={`panel library-panel${compact ? " compact" : ""}${phone ? " phone-panel-inner" : ""}`}
+      className={`panel library-panel${compact ? " compact" : ""}${phone ? " phone-panel-inner" : ""}${
+        barVisible ? " has-selbar" : ""
+      }`}
       onKeyDown={onPanelKeyDown}
     >
       {records.dialog}
       {phone && (
-        selectMode ? (
-          <div className="phone-head phone-selhead">
-            <button type="button" className="phone-textbtn" onClick={stopSelect}>
-              {t("cancel")}
-            </button>
-            <b>{t("selected_n", { n: selected.size })}</b>
-            <button
-              type="button"
-              className="phone-textbtn"
-              disabled={total === 0 || allSelected}
-              onClick={selectAllResults}
-            >
-              {t("select_all_results")}
-            </button>
-          </div>
-        ) : (
           <div className="phone-head">
             <img className="phone-logo" src={appIcon} alt="" />
             <h1>
@@ -1052,7 +1250,6 @@ export default function Library({
               }}
             />
           </div>
-        )
       )}
 
       <div className="library-sticky" ref={stickyRef}>
@@ -1164,174 +1361,6 @@ export default function Library({
           }}
         />
 
-        {/* Batch tagging bar (desktop; on the phone it lives in a sheet). */}
-        {!phone && selectMode && (
-          <div className="batch-bar">
-            <div className="batch-bar-row">
-              <span className="batch-count">{t("selected_n", { n: selected.size })}</span>
-              <div className="btn-group" role="group">
-                <Button
-                  size="sm"
-                  icon="check"
-                  disabled={total === 0 || allSelected}
-                  onClick={selectAllResults}
-                >
-                  {t("select_all_results")}
-                </Button>
-                <Button
-                  size="sm"
-                  icon="deselect"
-                  disabled={selected.size === 0}
-                  onClick={() => setSelected(new Set())}
-                >
-                  {t("deselect_all")}
-                </Button>
-              </div>
-              <div className="spacer" />
-              <Button
-                variant="primary"
-                size="sm"
-                icon="check"
-                className="batch-done"
-                title={t("done")}
-                aria-label={t("done")}
-                onClick={stopSelect}
-              >
-                <span className="batch-btn-label">{t("done")}</span>
-              </Button>
-            </div>
-            <div className="batch-bar-row">
-              <div className="btn-group" role="group" aria-label={t("tags_label")}>
-                <Button
-                  size="sm"
-                  icon="tag"
-                  className={batchMode === "add" ? "on" : ""}
-                  aria-pressed={batchMode === "add"}
-                  title={t("batch_add_tag")}
-                  aria-label={t("batch_add_tag")}
-                  disabled={selected.size === 0}
-                  onClick={() => setBatchMode(batchMode === "add" ? null : "add")}
-                >
-                  <span className="batch-btn-label">{t("batch_add_tag")}</span>
-                </Button>
-                <Button
-                  size="sm"
-                  icon="untag"
-                  className={batchMode === "remove" ? "on" : ""}
-                  aria-pressed={batchMode === "remove"}
-                  title={t("batch_remove_tag")}
-                  aria-label={t("batch_remove_tag")}
-                  disabled={selected.size === 0}
-                  onClick={() => setBatchMode(batchMode === "remove" ? null : "remove")}
-                >
-                  <span className="batch-btn-label">{t("batch_remove_tag")}</span>
-                </Button>
-              </div>
-              <Popover
-                fixed
-                align="start"
-                open={batchSeriesOpen && !!batchTarget}
-                onClose={() => setBatchSeriesOpen(false)}
-                panelClassName="series-popover"
-                panelProps={{ role: "dialog", "aria-label": t("series_add_to") }}
-                trigger={
-                  <Button
-                    size="sm"
-                    icon="series"
-                    title={t("series_add_to_ellipsis")}
-                    aria-label={t("series_add_to_ellipsis")}
-                    aria-expanded={batchSeriesOpen}
-                    disabled={selected.size === 0}
-                    onClick={async () => {
-                      if (batchSeriesOpen) {
-                        setBatchSeriesOpen(false);
-                        return;
-                      }
-                      const target = await seriesTargetFor([...selected]);
-                      if (!target) {
-                        toast(t("series_upload_hint"));
-                        return;
-                      }
-                      setBatchTarget(target);
-                      setBatchSeriesOpen(true);
-                    }}
-                  >
-                    <span className="batch-btn-label">{t("series_add_to_ellipsis")}</span>
-                  </Button>
-                }
-              >
-                {batchTarget && series.picker(batchTarget, () => setBatchSeriesOpen(false), true)}
-              </Popover>
-              <Button
-                size="sm"
-                icon="download"
-                title={t("batch_download")}
-                aria-label={t("batch_download")}
-                disabled={selected.size === 0}
-                onClick={() => downloadSelected()}
-              >
-                <span className="batch-btn-label">{t("batch_download")}</span>
-              </Button>
-              <Button
-                size="sm"
-                icon="addToRefs"
-                variant={picker ? "primary" : undefined}
-                title={t("batch_add_ref")}
-                aria-label={t("batch_add_ref")}
-                disabled={selected.size === 0}
-                onClick={useSelectedAsRefs}
-              >
-                <span className="batch-btn-label">{t("batch_add_ref")}</span>
-              </Button>
-            </div>
-          </div>
-        )}
-        {!phone && selectMode && batchMode && selected.size > 0 && (
-          <div className="batch-tags">
-            <div className="batch-section">
-              <span className="batch-section-title">{t("apply_to_selected")}</span>
-              <div className="tag-chip-row">
-                {batchChips.length === 0 && (
-                  <span className="muted small">
-                    {t(batchMode === "remove" ? "no_tags_on_selected" : "no_tags")}
-                  </span>
-                )}
-                {batchChips.map(({ tag, n }) => (
-                  <button
-                    key={tag.id}
-                    className="tag-chip"
-                    onClick={() => applyBatch(tag.id)}
-                  >
-                    <Icon name={batchMode === "add" ? "add" : "remove"} size="sm" /> {tag.name}
-                    <span className="tag-count">{n}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-            {batchMode === "add" && (
-              <div className="batch-section">
-                <span className="batch-section-title">{t("create_new_tag")}</span>
-                <div className="tag-create">
-                  <input
-                    value={draft}
-                    placeholder={t("new_tag_placeholder")}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        createAndApply();
-                      }
-                    }}
-                  />
-                  <button onClick={createAndApply} disabled={!draft.trim()}>
-                    {t("create")}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
         {positionLine}
       </div>
 
@@ -1393,36 +1422,13 @@ export default function Library({
         onLongPress={phone ? () => setJumpOpen(true) : undefined}
       />
 
-      {phone && selectMode && (
-        <nav className="phone-selbar" aria-label={t("apply_to_selected")}>
-          <button
-            type="button"
-            disabled={selected.size === 0}
-            onClick={useSelectedAsRefs}
-          >
-            <Icon name="addToRefs" />
-            <span>{t("phone_use_as_ref")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={selected.size === 0}
-            onClick={() => {
-              setBatchMode("add");
-              setBatchSheet(true);
-            }}
-          >
-            <Icon name="tag" />
-            <span>{t("tags_label")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={selected.size === 0}
-            onClick={() => downloadSelected()}
-          >
-            <Icon name="download" />
-            <span>{t("batch_download")}</span>
-          </button>
-        </nav>
+      {selectionBar}
+      {batchEditIds && (
+        <BatchRecordModal
+          imageIds={batchEditIds}
+          onClose={() => setBatchEditIds(null)}
+          onSaved={changed}
+        />
       )}
 
       {phone && batchSheet && (

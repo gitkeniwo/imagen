@@ -1688,8 +1688,11 @@ body.resizing-sidebar .side-panel {
 
 /* library card additions */
 .card-img-wrap { position: relative; }
-.card.selected { outline: 2px solid var(--select-ring); border-radius: var(--radius-lg); }
-.card.selected .select-check { background: var(--select-ring); border-color: var(--select-ring); }
+.card.selected { outline: 2px solid var(--ui-accent); border-radius: var(--radius-lg); }
+.card.selected .select-check { background: var(--ui-accent); border-color: var(--ui-accent); }
+/* Library tiles: a thick ring drawn inward so it reads at a glance without
+   changing the tile's size or crowding its neighbours. */
+.lib-tile.selected { outline: 4px solid var(--ui-accent); outline-offset: -4px; }
 .select-check {
   position: absolute; top: 6px; left: 6px; width: 22px; height: 22px;
   border-radius: 50%; background: rgba(0,0,0,0.62); border: 1px solid rgba(255,255,255,0.7);
@@ -5640,3 +5643,42 @@ body.series-dragging, body.series-dragging * { cursor: grabbing !important; user
   .series-mark-btn.pick.on { color: var(--accent-fg); }
   .series-cover-change-btn { border-color: rgba(255, 255, 255, 0.35); }
 }
+
+/* Lazily filled context submenus (large selections). */
+.context-menu-loading { padding: var(--space-3); max-width: 240px; }
+
+/* Library selection bar: floats over the bottom of the grid. The anchor is
+   a zero-height sticky line at the bottom of the scroller, so the bar never
+   changes the grid's layout; `.has-selbar` pads the grid so the last row can
+   scroll clear of it. */
+.selbar-anchor {
+  position: sticky; bottom: 0; height: 0; z-index: 30;
+  pointer-events: none;
+}
+.selbar {
+  position: absolute; left: 50%; bottom: var(--space-3); transform: translateX(-50%);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: var(--space-0_5) var(--space-1);
+  max-width: calc(100% - var(--space-4)); width: max-content;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16), 0 1px 2px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(18px) saturate(1.5); -webkit-backdrop-filter: blur(18px) saturate(1.5);
+  pointer-events: auto;
+}
+.selbar-count { font-weight: 650; white-space: nowrap; margin-right: var(--space-1); font-variant-numeric: tabular-nums; }
+.selbar .btn { white-space: nowrap; }
+/* A line break between the status and the actions when the bar wraps. */
+.selbar-sep { flex-basis: 100%; height: 0; }
+@container (min-width: 560px) {
+  .selbar-sep { flex-basis: auto; width: 1px; height: auto; align-self: stretch; margin: var(--space-1) 0; background: var(--border); }
+}
+.library-panel.has-selbar .library-vgrid { margin-bottom: 112px; }
+.selbar-popover { padding: var(--space-3); width: 320px; }
+.selbar-tags { display: flex; flex-direction: column; gap: var(--space-2_5); }
+/* Phone: pinned above the section tab bar (fixed, 16px + ~58px tall). */
+.selbar-anchor.phone { position: fixed; left: 0; right: 0; bottom: calc(86px + env(safe-area-inset-bottom)); z-index: 61; }
+.selbar-anchor.phone .selbar { bottom: 0; }
+.library-panel.phone-panel-inner.has-selbar .library-vgrid { margin-bottom: 120px; }

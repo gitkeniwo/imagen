@@ -15,7 +15,7 @@ async function imageByName(page: import("@playwright/test").Page, name: string) 
   return img as { id: number; tags: { id: number; name: string }[] };
 }
 
-test("right-clicking an unselected image in select mode adds it, then opens the batch menu; Esc keeps the selection", async ({
+test("Finder right-click: a selected image opens the batch menu, an unselected one becomes the only selection", async ({
   page,
 }) => {
   await page.getByRole("button", { name: "Select", exact: true }).click();
@@ -24,17 +24,21 @@ test("right-clicking an unselected image in select mode adds it, then opens the 
   const selected = page.locator(".library-grid .lib-tile.selected");
   await expect(selected).toHaveCount(2);
 
-  await rightClick((await shownLibTile(page, "texture-terrazzo.png")));
+  await rightClick((await shownLibTile(page, "landscape-dunes.jpg")));
   await expect(contextMenu(page)).toBeVisible();
-  expect(await menuTitle(page)).toBe("3 selected");
+  expect(await menuTitle(page)).toBe("2 selected");
   expect(await menuLabels(page)).toEqual(
-    expect.arrayContaining(["Download", "Add tag", "Remove tag", "Move to Bin"]),
+    expect.arrayContaining(["Download", "Add tag", "Remove tag", "Edit records…", "Move to Bin"]),
   );
-  await expect(selected).toHaveCount(3);
-
+  // Esc closes the menu and keeps the selection.
   await page.keyboard.press("Escape");
   await expect(contextMenu(page)).toHaveCount(0);
-  await expect(selected).toHaveCount(3);
+  await expect(selected).toHaveCount(2);
+
+  await rightClick((await shownLibTile(page, "texture-terrazzo.png")));
+  expect(await menuTitle(page)).toBe("texture-terrazzo.png");
+  await expect(selected).toHaveCount(1);
+  await expect((await shownLibTile(page, "texture-terrazzo.png")).locator("xpath=ancestor::div[contains(@class,'lib-tile')]")).toHaveClass(/selected/);
 });
 
 test("new tag from the tag submenu lands on the image", async ({ page }) => {
