@@ -149,6 +149,29 @@ test("tag chip has no hover delete cross; right-click renames inline and shows d
   await expect(renamed).toBeVisible();
 });
 
+test("new tag from a tag chip menu: dashed row at the bottom creates a tag", async ({ page }) => {
+  const row = page.locator(".tag-filter-row");
+  const chip = row.locator(".tag-chip").filter({ hasText: /^产品/ }).first();
+  await rightClick(chip);
+  const menu = contextMenu(page);
+  await expect(menu).toBeVisible();
+  // The dashed new-tag row is the last thing in the menu, as in the Tags submenu.
+  await expect(menu.getByRole("menuitem").last()).toHaveText(/New tag…/);
+  await expect(menu.locator(".context-tag-create")).toHaveCount(1);
+
+  await menu.getByRole("menuitem", { name: "New tag…" }).click();
+  const input = menu.locator(".context-tag-create-row").getByRole("textbox", { name: "New tag…" });
+  await expect(input).toBeFocused();
+  await input.fill("e2e-from-chip");
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveCount(0);
+
+  await expect(row.locator(".tag-chip").filter({ hasText: /^e2e-from-chip/ })).toBeVisible();
+  const body = await (await page.request.get("/api/tags")).json();
+  const tags = Array.isArray(body) ? body : body.tags;
+  expect(tags.some((t: { name: string }) => t.name === "e2e-from-chip")).toBe(true);
+});
+
 test("keyboard: Shift+F10 on a tag chip opens the menu; delete confirms and clears the active filter", async ({ page }) => {
   const row = page.locator(".tag-filter-row");
   const chip = row.locator(".tag-chip").filter({ hasText: /^产品/ }).first();
