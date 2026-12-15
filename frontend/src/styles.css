@@ -808,6 +808,10 @@ body.resizing-sidebar .side-panel {
   color: var(--muted);
   font-size: var(--fs-sm);
 }
+/* New-tag row: one dashed 32px box shared by the tag chip menu's `create`
+   block and the Tags submenu. The click state swaps a <button> for a <div> +
+   <input>, so both must keep the same height (the global button rule adds
+   min-height: 36px otherwise, and the row shrinks when the input appears). */
 .context-tag-create,
 .context-tag-create-row {
   display: flex;
@@ -815,6 +819,7 @@ body.resizing-sidebar .side-panel {
   gap: var(--space-2);
   width: calc(100% - 8px);
   height: 32px;
+  min-height: 0;
   margin: 4px;
   padding: 0 9px;
   border: 1px dashed var(--border);
@@ -841,6 +846,9 @@ body.resizing-sidebar .side-panel {
   min-width: 0;
   padding: 0;
   border: 0;
+  /* Transparent and borderless: a radius here only rounds the native text
+     clip, which eats the leftmost glyph/caret corners at the row's edge. */
+  border-radius: 0;
   outline: 0;
   background: transparent;
   box-shadow: none;

@@ -532,19 +532,24 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
             onContextMenu={(event) => event.preventDefault()}
           >
             <div className="context-preview">
-              <div className={`context-preview-stack${previews.length > 1 ? " stacked" : ""}`}>
-                {previews
-                  .slice()
-                  .reverse()
-                  .map((preview, index) => (
-                    <img
-                      key={`${preview.id}-${index}`}
-                      src={imgThumbUrl(preview)}
-                      alt=""
-                      aria-hidden="true"
-                    />
-                  ))}
-              </div>
+              {/* Menus without images (the tag chip menu) have nothing to show
+                  in the thumbnail slot; leaving it out keeps the title flush
+                  left instead of pushed toward the middle. */}
+              {previews.length > 0 && (
+                <div className={`context-preview-stack${previews.length > 1 ? " stacked" : ""}`}>
+                  {previews
+                    .slice()
+                    .reverse()
+                    .map((preview, index) => (
+                      <img
+                        key={`${preview.id}-${index}`}
+                        src={imgThumbUrl(preview)}
+                        alt=""
+                        aria-hidden="true"
+                      />
+                    ))}
+                </div>
+              )}
               <div className="context-preview-text">
                 <strong>{title}</strong>
                 <span>{meta}</span>

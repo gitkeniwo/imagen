@@ -46,7 +46,10 @@ test("new tag from the tag submenu lands on the image", async ({ page }) => {
   await contextMenu(page).getByRole("menuitem", { name: "Tags" }).click();
   const sub = submenu(page);
   await expect(sub).toBeVisible();
+  // Same shared row: the height must not change when the input appears.
+  const before = await sub.locator(".context-tag-create").boundingBox();
   await sub.getByRole("menuitem", { name: "New tag…" }).click();
+  expect((await sub.locator(".context-tag-create-row").boundingBox())?.height).toBe(before?.height);
   await sub.getByRole("textbox", { name: "New tag…" }).fill("e2e-alpine");
   await page.keyboard.press("Enter");
   await expect(contextMenu(page)).toHaveCount(0);
@@ -159,7 +162,14 @@ test("new tag from a tag chip menu: dashed row at the bottom creates a tag", asy
   await expect(menu.getByRole("menuitem").last()).toHaveText(/New tag…/);
   await expect(menu.locator(".context-tag-create")).toHaveCount(1);
 
+  // The menu has no thumbnail slot for a tag title: the title sits at the left.
+  await expect(menu.locator(".context-preview-stack")).toHaveCount(0);
+
+  // Switching the dashed row to its input keeps the same height.
+  const before = await menu.locator(".context-tag-create").boundingBox();
   await menu.getByRole("menuitem", { name: "New tag…" }).click();
+  const rowBox = await menu.locator(".context-tag-create-row").boundingBox();
+  expect(rowBox?.height).toBe(before?.height);
   const input = menu.locator(".context-tag-create-row").getByRole("textbox", { name: "New tag…" });
   await expect(input).toBeFocused();
   await input.fill("e2e-from-chip");
