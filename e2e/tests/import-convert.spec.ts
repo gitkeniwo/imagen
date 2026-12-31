@@ -95,6 +95,41 @@ test("files dropped on the left panel import as Imported with the selected tag; 
   expect(Math.abs(Date.parse(hist.created_at) - Date.now())).toBeLessThan(5 * 60_000);
 });
 
+test("a multi-file drop keeps Finder's order in the newest-first Library", async ({ page }) => {
+  await page.evaluate(async () => {
+    const dt = new DataTransfer();
+    for (let i = 1; i <= 3; i++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 9;
+      canvas.height = 7;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = `rgb(${i * 60}, 40, 90)`;
+      ctx.fillRect(0, 0, 9, 7);
+      const blob = await new Promise<Blob>((done) => canvas.toBlob((b) => done(b!), "image/png"));
+      dt.items.add(new File([blob], `dropped-order-${i}.png`, { type: "image/png" }));
+    }
+    const target = document.querySelector("aside.side-panel .side-scroll")!;
+    const r = target.getBoundingClientRect();
+    const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    const fire = (type: string) =>
+      target.dispatchEvent(
+        new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, ...at }),
+      );
+    fire("dragenter");
+    fire("dragover");
+    fire("drop");
+  });
+  await expect(toasts(page)).toContainText("Imported 3");
+  const body = await (
+    await page.request.get("/api/images?limit=50&q=dropped-order-")
+  ).json();
+  expect(body.images.map((i: Img) => i.filename)).toEqual([
+    "dropped-order-1.png",
+    "dropped-order-2.png",
+    "dropped-order-3.png",
+  ]);
+});
+
 test("a file dragged over the right panel raises the composer drop box, not the import overlay", async ({ page }) => {
   const existing = await imageByName(page, "texture-terrazzo.png");
   await dragFiles(page, ".main-col .main-panel", existing.id, "over");

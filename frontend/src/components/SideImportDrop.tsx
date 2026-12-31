@@ -1,6 +1,7 @@
 import { type DragEvent as ReactDragEvent, useCallback, useRef, useState } from "react";
 import { api, type Tag } from "../api";
 import { isFileDrag, isImageDrag } from "../imageDrag";
+import { importBatches, reverseImportOrder } from "../importOrder";
 import { useI18n } from "../i18n";
 import { useToast } from "./Toast";
 import Icon from "./ui/Icon";
@@ -10,28 +11,6 @@ import Icon from "./ui/Icon";
 // out of the library carry IMAGE_MIME, never "Files", so they never import.
 function isExternalFileDrag(dt: DataTransfer | null) {
   return isFileDrag(dt) && !isImageDrag(dt);
-}
-
-// Large drops go up in small sequential batches, so neither the webview nor
-// the backend holds hundreds of files at once.
-const BATCH_FILES = 16;
-const BATCH_BYTES = 32 * 1024 * 1024;
-
-export function importBatches(files: File[]): File[][] {
-  const out: File[][] = [];
-  let cur: File[] = [];
-  let bytes = 0;
-  for (const f of files) {
-    if (cur.length && (cur.length >= BATCH_FILES || bytes + f.size > BATCH_BYTES)) {
-      out.push(cur);
-      cur = [];
-      bytes = 0;
-    }
-    cur.push(f);
-    bytes += f.size;
-  }
-  if (cur.length) out.push(cur);
-  return out;
 }
 
 export function useSideImportDrop({
@@ -57,7 +36,9 @@ export function useSideImportDrop({
       let done = 0;
       setProgress({ done, total: images.length });
       try {
-        for (const batch of importBatches(images)) {
+        // The Library lists newest ids first, so upload the drop reversed to
+        // show the files in Finder's order while later drops still come first.
+        for (const batch of importBatches(reverseImportOrder(images))) {
           const res = await api.importImages(batch, tag?.id ?? null);
           total.imported += res.imported;
           total.skipped += res.skipped;
