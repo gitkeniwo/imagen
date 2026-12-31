@@ -1,0 +1,112 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch or tag to check (default the caller's ref)
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_PYTHON: '3.12'
+  CI: '1'
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Unit tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Check frontend dialogs
+        run: desktop/scripts/check_frontend.sh
+
+      - name: Check version sync
+        run: python3 desktop/scripts/check_versions.py
+
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend for server auth check
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --group dev --group cloud
+
+      - name: Pytest
+        working-directory: backend
+        run: uv run --frozen --group dev --group cloud pytest
+
+      - name: Series check
+        run: backend/.venv/bin/python desktop/scripts/check_series.py
+
+      - name: Imported check
+        run: backend/.venv/bin/python desktop/scripts/check_imported.py
+
+      - name: Timeline check
+        run: backend/.venv/bin/python desktop/scripts/check_timeline.py
+
+      - name: Server auth check
+        run: desktop/scripts/check_server_auth.sh

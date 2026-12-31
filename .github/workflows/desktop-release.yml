@@ -38,15 +38,15 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
-  # Pre-release UI/backend checks. Nothing below runs unless they pass: no
+  # Pre-release checks. Nothing below runs unless they pass: no
   # build, no GitHub Release, no Homebrew tap update.
-  ui-check:
-    uses: ./.github/workflows/ui-check.yml
+  checks:
+    uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ inputs.tag || github.ref }}
 
   release:
-    needs: ui-check
+    needs: checks
     # Apple silicon runner; the app is arm64-only.
     runs-on: macos-15
     timeout-minutes: 90
