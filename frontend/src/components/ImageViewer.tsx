@@ -683,7 +683,6 @@ export default function ImageViewer({
       message: t("confirm_delete"),
       confirmLabel: t("move_to_bin"),
       danger: true,
-      aboveViewer: true,
     });
     if (!ok) return;
     try {
@@ -1442,7 +1441,6 @@ export default function ImageViewer({
       {editingGen && (
         <AddHistoryModal
           existing={editingGen}
-          aboveViewer
           onClose={() => setEditingGen(null)}
           onSaved={() => {
             setEditingGen(null);
@@ -1455,7 +1453,6 @@ export default function ImageViewer({
       {creatingRecord && (
         <AddHistoryModal
           initialOutput={current}
-          aboveViewer
           onClose={() => setCreatingRecord(false)}
           onSaved={() => {
             setCreatingRecord(false);
@@ -1470,7 +1467,6 @@ export default function ImageViewer({
       {duplicatingGen && (
         <AddHistoryModal
           duplicate={duplicatingGen}
-          aboveViewer
           onClose={() => setDuplicatingGen(null)}
           onSaved={() => {
             setDuplicatingGen(null);

@@ -153,7 +153,6 @@ export default function BatchRecordModal({
         message: t("batch_edit_skip_confirm", { n: summary.noRecord, m: summary.records }),
         confirmLabel: t("save"),
         // Above this modal (same overlay layer otherwise).
-        aboveViewer: true,
       });
       if (!ok) return;
     }

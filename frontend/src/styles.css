@@ -1539,8 +1539,9 @@ body.resizing-sidebar .side-panel {
 .gen-inputs img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--panel-2); cursor: pointer; }
 .arrow { color: var(--muted); align-self: center; font-size: var(--fs-lg); }
 
-.overlay { position: fixed; inset: 0; background: var(--overlay-bg); display: flex; align-items: center; justify-content: center; z-index: 50; }
-.overlay-above-viewer { z-index: 110; }
+.overlay { position: fixed; inset: 0; background: var(--overlay-bg); display: flex; align-items: center; justify-content: center; z-index: 95; }
+/* Any dialog asked for while the lightbox is open stacks above it. */
+body:has(.viewer-overlay:not(.nested)) .overlay:not(.confirm-overlay) { z-index: 110; }
 .modal { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: var(--space-6); width: 440px; max-width: 92vw; box-shadow: var(--shadow-lg); }
 
 .spinner {
@@ -2552,6 +2553,8 @@ body.manager-open { overflow: hidden; }
   display: inline-flex; align-items: center; justify-content: center;
 }
 /* The picker header carries count + Done, so close joins the row instead of floating over it. */
+/* The picker opens from inside a dialog, so it stacks above every dialog. */
+.manager-overlay.picker-overlay { z-index: 115; }
 .picker-overlay .manager-close { position: static; }
 .picker-count { font-size: var(--fs-md); font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
 
@@ -4591,8 +4594,6 @@ button.rm-connpill.lost { background: var(--badge-blocked-bg); border-color: var
 
 /* ===== phone: dialogs go full screen above the tab capsule ===== */
 @media (max-width: 639.98px) {
-  .overlay { z-index: 75; }
-  .overlay-above-viewer { z-index: 110; }
   .settings-modal,
   .draft-editor-modal,
   .import-modal {
@@ -5964,7 +5965,6 @@ body.series-dragging, body.series-dragging * { cursor: grabbing !important; user
 
 
 /* ===== Mac app: cloud libraries ===== */
-.cl-overlay { z-index: 80; }
 .cl-dialog { width: 480px; padding: 25px; display: flex; flex-direction: column; }
 .cl-dialog h3 { margin: 0 0 20px; font-size: 17px; font-weight: 650; }
 label.cl-field { margin: 0; }

@@ -59,7 +59,6 @@ export default function AddHistoryModal({
   initialOutput,
   onClose,
   onSaved,
-  aboveViewer = false,
 }: {
   existing?: Generation;
   duplicate?: Generation;
@@ -67,8 +66,6 @@ export default function AddHistoryModal({
   initialOutput?: ImageRow;
   onClose: () => void;
   onSaved: () => void;
-  /** Render above the image viewer when opened from its metadata panel. */
-  aboveViewer?: boolean;
 }) {
   const { t } = useI18n();
   const { open: openContextMenu } = useContextMenu();
@@ -277,7 +274,7 @@ export default function AddHistoryModal({
 
   return createPortal(
     <div
-      className={`overlay${aboveViewer ? " overlay-above-viewer" : ""}`}
+      className="overlay"
       role="dialog"
       aria-modal="true"
       onPointerDown={(e) => {

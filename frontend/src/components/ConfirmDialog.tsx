@@ -18,8 +18,6 @@ export interface ConfirmOptions {
   cancelLabel?: string;
   /** Destructive actions get the red confirm button. */
   danger?: boolean;
-  /** Raised above the image viewer when confirming from its context menu. */
-  aboveViewer?: boolean;
   /** Extra content under the message (series-v2 B1a: move summary). */
   details?: ReactNode;
 }
@@ -106,7 +104,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       {request && (
         <div
-          className={`overlay confirm-overlay${request.aboveViewer ? " overlay-above-viewer" : ""}`}
+          className="overlay confirm-overlay"
           role="alertdialog"
           aria-modal="true"
           aria-labelledby="confirm-dialog-title"

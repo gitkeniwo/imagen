@@ -1,3 +1,4 @@
 .confirm-dialog { width: 420px; }
 .confirm-message { margin: 0; line-height: 1.5; white-space: pre-wrap; }
-.confirm-overlay.overlay-above-viewer { z-index: 130; }
+/* Asked from anywhere: above full-screen pages, viewer, sheets and popovers. */
+.overlay.confirm-overlay { z-index: 250; }

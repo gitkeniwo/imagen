@@ -107,7 +107,6 @@ export function useSeriesActions(onChanged?: () => void) {
       return askConfirm({
         title: t("sv2_move_title", { n: moved, series: name }),
         message: t("sv2_move_body"),
-        aboveViewer: true,
         confirmLabel: t("sv2_move_confirm", { n: moved }),
         details: (
           <ul className="sv2-move-list">

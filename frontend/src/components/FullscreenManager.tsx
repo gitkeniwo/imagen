@@ -58,8 +58,8 @@ export default function FullscreenManager({
   // Esc closes; lock background scroll while open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Defer to the image lightbox when it's open, so one Esc closes only it.
-      if (e.key === "Escape" && !document.querySelector(".viewer-overlay")) {
+      // Defer to the lightbox or a dialog on top, so one Esc closes only that.
+      if (e.key === "Escape" && !document.querySelector(".viewer-overlay, .overlay")) {
         onClose();
       }
     };
