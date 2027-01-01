@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   build:
+    name: build (${{ matrix.target }})
     runs-on: ubuntu-latest
     # Two images from one Dockerfile. The cloud one gets the same tags with a
     # `-cloud` suffix (latest-cloud, sha-xxx-cloud, 1.2.3-cloud, 1.2-cloud).
