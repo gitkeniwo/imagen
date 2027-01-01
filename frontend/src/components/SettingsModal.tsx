@@ -8,6 +8,7 @@ import {
   settingsApi,
 } from "../api";
 import { useI18n } from "../i18n";
+import { useViewerMinimap } from "../viewerPrefs";
 import Icon, { type IconName } from "./ui/Icon";
 import { Button, IconButton } from "./ui/Button";
 import Segmented from "./ui/Segmented";
@@ -68,6 +69,7 @@ export default function SettingsModal({
   setUndoSeconds: (n: number) => void;
 }) {
   const { t, lang, setLang } = useI18n();
+  const [minimap, setMinimap] = useViewerMinimap();
   const { remote, hostName, device, role, signOut, session, cloudApp } = useRemote();
   const askConfirm = useConfirm();
   const toast = useToast();
@@ -564,6 +566,20 @@ export default function SettingsModal({
                     onClick={() => setUndoSeconds(Math.min(60, undoSeconds + 1))}
                   />
                 </div>
+              </div>
+              <div className="settings-pref-row">
+                <span className="settings-pref-label">
+                  {t("viewer_minimap")}
+                  <span className="muted small">{t("viewer_minimap_hint")}</span>
+                </span>
+                <Segmented
+                  value={minimap ? "on" : "off"}
+                  onChange={(value) => setMinimap(value === "on")}
+                  options={[
+                    { value: "on", label: t("pref_on") },
+                    { value: "off", label: t("pref_off") },
+                  ]}
+                />
               </div>
               <p className="muted small m-0">{t("settings_prefs_instant")}</p>
               {remote && <p className="muted small m-0">{t("remote_prefs_note")}</p>}

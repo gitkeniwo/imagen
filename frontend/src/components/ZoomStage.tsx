@@ -4,6 +4,8 @@ import { useI18n } from "../i18n";
 import { IconButton } from "./ui/Button";
 import Icon from "./ui/Icon";
 import { displayName } from "../displayName";
+import { useViewerMinimap } from "../viewerPrefs";
+import { useIsPhone } from "../useIsPhone";
 import {
   openContextMenuFromEvent,
   openContextMenuFromKeyboard,
@@ -15,8 +17,8 @@ import {
 //   fills the stage on its limiting axis. Zoom is capped at 8× fit.
 // - Pinch: WebKit `gesture*` events (WKWebView, Safari) and Chromium's
 //   ctrl+wheel; both are cancelled so the app's own page zoom never kicks in.
-//   Two-finger scroll and mouse drag pan; double-click zooms in from Fit and
-//   returns to Fit from any zoomed state.
+//   Two-finger scroll and mouse drag pan. Double-click enters and leaves full
+//   screen; on a phone, double-tap zooms in from Fit and back.
 // - Only the wrapper's transform changes; updates are batched per frame and
 //   `will-change` is set only while a gesture is running.
 // - The thumbnail paints first; the original is decoded off-screen
@@ -68,6 +70,8 @@ export default function ZoomStage({
   children?: ReactNode;
 }) {
   const { t } = useI18n();
+  const phone = useIsPhone();
+  const [showMini] = useViewerMinimap();
   const stageRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState<View>({ s: 1, x: 0, y: 0 });
@@ -302,7 +306,9 @@ export default function ZoomStage({
   );
 
   // Mouse/pen drag to pan while zoomed, and horizontal swipe to page while fit.
-  const drag = useRef<{ id: number; x: number; y: number } | null>(null);
+  // `pending` is a press on an edge zone while zoomed: it stays a click (page)
+  // until the pointer moves far enough to be a pan.
+  const drag = useRef<{ id: number; x: number; y: number; pending: boolean } | null>(null);
   const [dragging, setDragging] = useState(false);
 
   const armClickSuppression = () => {
@@ -387,8 +393,10 @@ export default function ZoomStage({
     }
 
     cancelSwipe();
-    if (!zoomed || e.button !== 0 || target?.closest("button")) return;
-    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if (!zoomed || e.button !== 0) return;
+    if (!zone && target?.closest("button")) return;
+    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, pending: !!zone };
+    if (zone) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
   };
@@ -402,6 +410,17 @@ export default function ZoomStage({
     }
     const d = drag.current;
     if (!d || d.id !== e.pointerId) return;
+    if (d.pending) {
+      // A press that ended outside the stage leaves no pointerup behind.
+      if (!e.buttons) {
+        drag.current = null;
+        return;
+      }
+      if (Math.abs(e.clientX - d.x) <= 8 && Math.abs(e.clientY - d.y) <= 8) return;
+      d.pending = false;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragging(true);
+    }
     const cur = viewRef.current;
     nudge();
     commit(clamp({ s: cur.s, x: cur.x + e.clientX - d.x, y: cur.y + e.clientY - d.y }));
@@ -450,6 +469,10 @@ export default function ZoomStage({
     window.clearTimeout(controlsClickTimer.current);
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest("button")) return;
+    if (!phone) {
+      onTogglePanel();
+      return;
+    }
     const r = e.currentTarget.getBoundingClientRect();
     if (zoomed) toFit();
     else zoomAt(minS < 1 ? 1 : minS * 2, e.clientX - r.left, e.clientY - r.top);
@@ -529,7 +552,7 @@ export default function ZoomStage({
 
       {children}
 
-      {mini && (
+      {showMini && mini && (
         <div className="zoom-mini" style={{ width: miniW, height: Math.min(miniH, 120) }} aria-hidden="true">
           <img src={imgThumbUrl(image)} alt="" />
           <span

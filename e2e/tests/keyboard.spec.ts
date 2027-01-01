@@ -121,7 +121,7 @@ test("zoomed: ← / → still page, and the next image opens at Fit", async ({ p
   const before = await viewerTitle(page).innerText();
   await expect(fit).toHaveAttribute("aria-pressed", "true");
 
-  await v.locator(".zoom-layer img").dblclick();
+  await v.getByRole("button", { name: "Zoom in" }).click();
   await expect(fit).toHaveAttribute("aria-pressed", "false");
   // The on-screen arrows hide while zoomed (they would pan, not page).
   await expect(v.locator(".viewer-nav.next")).toBeHidden();

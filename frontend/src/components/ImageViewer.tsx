@@ -208,8 +208,8 @@ export default function ImageViewer({
   const [creatingRecord, setCreatingRecord] = useState(false);
   // none | imported | app — decides "Convert to Imported/Uploaded".
   const [recordKind, setRecordKind] = useState<ImageRecordKind | undefined>(undefined);
-  // While zoomed the on-screen arrows and edge zones hide (a click there would
-  // pan), but ←/→ still page; ZoomStage resets the next image to fit.
+  // While zoomed the on-screen arrows hide; the edge zones and ←/→ still page,
+  // and ZoomStage resets the next image to fit.
   const [zoomed, setZoomed] = useState(false);
   const onZoomedChange = useCallback((z: boolean) => setZoomed(z), []);
   const [panelHidden, setPanelHidden] = useState(false);
@@ -1077,33 +1077,29 @@ export default function ImageViewer({
           {multi && (
             <>
               <span className="viewer-count">{globalPosition} / {total}</span>
-              {/* The outer fifths of the stage switch images while not zoomed. */}
-              {!zoomed && (
-                <>
-                  <button
-                    type="button"
-                    className="viewer-zone prev"
-                    aria-label={t("prev_image")}
-                    aria-disabled={edgePrevDisabled}
-                    tabIndex={phone ? undefined : -1}
-                    aria-hidden={phone ? undefined : true}
-                    onClick={() => {
-                      if (!edgePrevDisabled) prev();
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="viewer-zone next"
-                    aria-label={t("next_image")}
-                    aria-disabled={edgeNextDisabled}
-                    tabIndex={phone ? undefined : -1}
-                    aria-hidden={phone ? undefined : true}
-                    onClick={() => {
-                      if (!edgeNextDisabled) next();
-                    }}
-                  />
-                </>
-              )}
+              {/* A click in the outer fifths of the stage switches images. */}
+                <button
+                  type="button"
+                  className="viewer-zone prev"
+                  aria-label={t("prev_image")}
+                  aria-disabled={edgePrevDisabled}
+                  tabIndex={phone ? undefined : -1}
+                  aria-hidden={phone ? undefined : true}
+                  onClick={() => {
+                    if (!edgePrevDisabled) prev();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="viewer-zone next"
+                  aria-label={t("next_image")}
+                  aria-disabled={edgeNextDisabled}
+                  tabIndex={phone ? undefined : -1}
+                  aria-hidden={phone ? undefined : true}
+                  onClick={() => {
+                    if (!edgeNextDisabled) next();
+                  }}
+                />
               <IconButton
                 className="viewer-nav prev"
                 variant="overlay"

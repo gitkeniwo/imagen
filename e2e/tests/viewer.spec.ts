@@ -115,3 +115,48 @@ test("display names have no milliseconds", async ({ page }) => {
     expect(names).toContain(await expectedName(page, g.filename));
   }
 });
+
+test("double-click toggles full screen; zoomed edge zones page", async ({ page }) => {
+  await openViewerOn(page, "landscape-alps.jpg");
+  const v = viewer(page);
+  const info = v.getByRole("complementary", { name: "Image info" });
+  const image = v.locator(".zoom-layer img");
+  await image.dblclick();
+  await expect(info).toBeHidden();
+  await image.dblclick();
+  await expect(info).toBeVisible();
+
+  const zoomIn = v.getByRole("button", { name: "Zoom in" });
+  const map = v.locator(".zoom-mini");
+  await zoomIn.click();
+  await expect(map).toBeVisible();
+
+  // Dragging from an edge zone pans; only a click pages.
+  const name = await viewerTitle(page).innerText();
+  const stage = (await v.locator(".viewer-stage").boundingBox())!;
+  const y = stage.y + stage.height / 2;
+  await page.mouse.move(stage.x + stage.width - 20, y);
+  await page.mouse.down();
+  await page.mouse.move(stage.x + stage.width - 140, y, { steps: 5 });
+  await page.mouse.up();
+  await expect(viewerTitle(page)).toHaveText(name);
+
+  await page.mouse.click(stage.x + stage.width - 20, y);
+  await expect(viewerTitle(page)).not.toHaveText(name);
+  await zoomIn.click();
+  await page.mouse.click(stage.x + 20, y);
+  await expect(viewerTitle(page)).toHaveText(name);
+});
+
+test("the zoom position map can be turned off in Preferences", async ({ page }) => {
+  await openApp(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Preferences" }).click();
+  await page.getByRole("button", { name: "Off", exact: true }).click();
+  await page.keyboard.press("Escape");
+  await (await shownLibTile(page, "landscape-alps.jpg")).click();
+  const v = viewer(page);
+  await v.getByRole("button", { name: "Zoom in" }).click();
+  await expect(v.getByRole("button", { name: "Fit", exact: true })).toHaveAttribute("aria-pressed", "false");
+  await expect(v.locator(".zoom-mini")).toHaveCount(0);
+});
