@@ -278,6 +278,20 @@ async function visibleMonths(page: Page) {
   );
 }
 
+/** aria-label ("March 2026 · 4") of the first month fully inside the strip's viewport. */
+async function leftmostVisibleMonthLabel(page: Page) {
+  const strip = page.locator(".jump-strip");
+  const box = (await strip.boundingBox())!;
+  return strip.locator(".jump-strip-month").evaluateAll(
+    (els, viewport) =>
+      els.find((el) => {
+        const r = el.getBoundingClientRect();
+        return r.left >= viewport.x - 0.5 && r.right <= viewport.x + viewport.width + 0.5;
+      })?.getAttribute("aria-label") ?? "",
+    box,
+  );
+}
+
 test("tapping the position line opens a headless jump drawer with 7 whole months", async ({ page }) => {
   await page.locator(".lib-position").tap();
   const dialog = page.getByRole("dialog", { name: "Jump to" });
@@ -288,8 +302,21 @@ test("tapping the position line opens a headless jump drawer with 7 whole months
   await expect(page.locator(".jump-search-box input")).toHaveCSS("font-size", "16px");
   await expect(page.locator(".jump-strip")).toHaveCSS("scrollbar-width", "none");
   await expect.poll(() => visibleMonths(page)).toBe(7);
-  // The leftmost month pins its year at the left edge of the strip.
-  await expect(page.locator(".jump-strip-year-pin")).toHaveText("2026");
+  // The leftmost month pins its year at the left edge of the strip, except for
+  // January, which already names its year. The expected year comes from the
+  // month actually shown, since the library's dates follow the clock.
+  const leftmost = await leftmostVisibleMonthLabel(page);
+  const year = leftmost.match(/\d{4}/)?.[0];
+  expect(year, `year in "${leftmost}"`).toBeTruthy();
+  // The app labels months in en-US or zh-CN (see timeline.ts formatMonthLong).
+  const januaryLabels = ["en-US", "zh-CN"].map((loc) =>
+    new Intl.DateTimeFormat(loc, { year: "numeric", month: "long" }).format(new Date(Number(year), 0, 1, 12)),
+  );
+  if (januaryLabels.some((label) => leftmost.startsWith(label))) {
+    await expect(page.locator(".jump-strip-year-pin")).toHaveCount(0);
+  } else {
+    await expect(page.locator(".jump-strip-year-pin")).toHaveText(year!);
+  }
 
   await page.getByRole("button", { name: "Cancel" }).tap();
   await expect(dialog).toHaveCount(0);

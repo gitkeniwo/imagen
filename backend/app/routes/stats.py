@@ -21,10 +21,18 @@ PERIODS = ["day", "week", "month", "year", "all"]
 
 
 def _parse_dt(ts):
+    """Parse a stored timestamp into local time.
+
+    The windows below compare against ``date.today()`` (local), so the rows
+    must be bucketed by local date too; otherwise, just after UTC midnight,
+    a UTC-dated row falls outside the local "today" window while the chart
+    still counts it in the wider periods.
+    """
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except (ValueError, AttributeError):
         return None
+    return dt.astimezone() if dt.tzinfo else dt
 
 
 def _in_window(d: date, period: str, today: date) -> bool:
