@@ -6,6 +6,7 @@ import { shellAction } from "../../shell";
 import { Button } from "../ui/Button";
 import Icon from "../ui/Icon";
 import { cacheUsage, formatSize } from "./format";
+import RefreshOriginals from "./RefreshOriginals";
 import UploadToCloud from "./UploadToCloud";
 import { useCacheSummary } from "./useCacheSummary";
 import type { QueueCounts } from "./useSwitchConfirm";
@@ -72,6 +73,8 @@ export default function LocalStorageSettings({
             </div>
             <span className="cl-value">{formatSize(info.originals.bytes)}</span>
           </div>
+          {/* Same condition as uploading: the Mac's own window only. */}
+          {canUpload && <RefreshOriginals />}
           <div className="rm-row">
             <Icon name="columnSettings" size="sm" />
             <div className="rm-row-text">

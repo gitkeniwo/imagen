@@ -184,11 +184,13 @@ else:
     if remote.is_desktop():
         from .routes import cloud_libraries as cloud_libraries_routes
         from .routes import cloud_upload as cloud_upload_routes
+        from .routes import originals as originals_routes
 
         app.include_router(remote_routes.router)
         app.include_router(desktop_routes.router)
         app.include_router(cloud_libraries_routes.router)
         app.include_router(cloud_upload_routes.router)
+        app.include_router(originals_routes.router)
     elif remote.is_server_auth():
         app.include_router(remote_routes.router)
 

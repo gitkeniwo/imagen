@@ -838,6 +838,14 @@ test.describe("Mac app cloud libraries", () => {
     await page.reload();
     settings = await openSettings(page, "Storage");
     await expect(row).toContainText("1 image wasn’t uploaded");
+    // The check names the missing original; nothing to refresh.
+    await settings.locator(".rm-row", { hasText: "Refresh edited originals" })
+      .getByRole("button", { name: "Check…" }).click();
+    const checked = page.getByRole("dialog", { name: "Refresh edited originals" });
+    await expect(checked).toContainText("All originals match their records.", { timeout: 30_000 });
+    await expect(checked).toContainText("can’t be refreshed: 1");
+    await uploadShot(page, "Storage-refresh-originals");
+    await checked.getByRole("button", { name: "Close", exact: true }).last().click();
 
     // An unreachable server says so and can be retried.
     await link.down();

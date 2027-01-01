@@ -776,6 +776,33 @@ def test_original_rotated_after_storing_is_sent_as_it_is_now(world: World):
     assert world.upload()["counts"] == NOTHING
 
 
+def test_refresh_brings_an_edited_original_up_to_date(world: World):
+    local = world.local
+    turned = local.image(_png((9, 9, 9), (40, 20)), "turned.png")
+    local.image(_png((1, 2, 3)), "same.png")
+    before = scalar(world.local_dir, f"SELECT file_path FROM images WHERE id = {turned}")
+    edited = _png((9, 9, 9), (20, 40))
+    with open(before, "wb") as fh:
+        fh.write(edited)
+
+    found = local.ok("POST", "/api/originals/scan")
+    assert found["checked"] == 2 and not found["broken"]
+    assert [i["id"] for i in found["changed"]] == [turned]
+    assert local.ok("POST", "/api/originals/refresh", json={"ids": [turned]}) == {
+        "refreshed": 1, "duplicates": 0,
+    }
+
+    sha = hashlib.sha256(edited).hexdigest()
+    where = f"FROM images WHERE id = {turned}"
+    assert scalar(world.local_dir, f"SELECT sha256 {where}") == sha
+    assert scalar(world.local_dir, f"SELECT width {where}") == 20
+    assert scalar(world.local_dir, f"SELECT height {where}") == 40
+    assert (world.local_dir / "thumbs" / f"{sha}.webp").is_file()
+    assert (world.local_dir / "images" / f"{sha}.png").read_bytes() == edited
+    assert Path(before).is_file()  # kept for earlier database backups
+    assert local.ok("POST", "/api/originals/scan")["changed"] == []
+
+
 def test_purged_object_awaiting_deletion_is_sent_again(world: World):
     """An original the cloud queued for deletion, then removed, comes back."""
     world.local.image(_png((5, 6, 7)), "a.png")

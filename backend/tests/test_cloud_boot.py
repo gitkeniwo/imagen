@@ -793,3 +793,24 @@ def test_dockerfile_stages_checksums_and_privacy() -> None:
     assert "python" in dockerfile and "app.cloud_boot" in dockerfile
     assert "http://127.0.0.1:8000/api/health" in dockerfile
     assert "fly" not in dockerfile.lower()
+
+
+def test_litestream_intervals_can_be_set_by_environment(monkeypatch, tmp_path):
+    cloud_boot = importlib.import_module("app.cloud_boot")
+
+    class S3:
+        bucket, endpoint, region, path_style = "b", "http://x", "r", True
+        access_key_id = secret_access_key = "x"
+
+    text = cloud_boot.render_litestream_config(tmp_path / "app.db", S3())
+    assert "sync-interval: 10s" in text and "l0-retention-check-interval: 1h" in text
+
+    monkeypatch.setenv("IMAGEN_LITESTREAM_SYNC_INTERVAL", "1m")
+    monkeypatch.setenv("IMAGEN_LITESTREAM_COMPACTION", "10m, 2h")
+    text = cloud_boot.render_litestream_config(tmp_path / "app.db", S3())
+    assert "sync-interval: 1m" in text
+    assert "levels:\n  - interval: 10m\n  - interval: 2h\nsnapshot:" in text
+
+    monkeypatch.setenv("IMAGEN_LITESTREAM_L0_CHECK_INTERVAL", "0s")
+    with pytest.raises(cloud_boot.BootError):
+        cloud_boot.render_litestream_config(tmp_path / "app.db", S3())
