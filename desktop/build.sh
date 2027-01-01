@@ -43,10 +43,18 @@ echo "==> frontend (npm ci && npm run build)"
 
 echo "==> backend (PyInstaller onedir)"
 rm -rf "$ROOT/desktop/src-tauri/resources/imagen-backend"
-(cd "$ROOT/backend" && uv sync --group desktop --frozen && \
-  uv run pyinstaller ../desktop/imagen-backend.spec \
+# The app must not ship test or cloud-server packages: uv installs the `dev`
+# group by default, and its test tools pull in boto3.
+(cd "$ROOT/backend" && uv sync --group desktop --no-dev --frozen && \
+  uv run --no-sync pyinstaller ../desktop/imagen-backend.spec \
     --distpath ../desktop/src-tauri/resources \
     --workpath ./build-desktop --noconfirm)
+for pkg in boto3 botocore; do
+  if [ -e "$ROOT/desktop/src-tauri/resources/imagen-backend/_internal/$pkg" ]; then
+    echo "FAIL: $pkg ended up in the packaged backend" >&2
+    exit 1
+  fi
+done
 
 echo "==> Tauri bundle (aarch64-apple-darwin, app only)"
 (cd "$ROOT/desktop" && npm ci && npx tauri build --target aarch64-apple-darwin --bundles app)
