@@ -142,3 +142,28 @@ test("batch edit records: prompt append, inputs replace / append, images without
   await page.getByRole("alertdialog").filter({ hasText: "will be skipped" }).getByRole("button", { name: "Save" }).click();
   await expect.poll(async () => (await inputIds(page, after.id)).length).toBe(1);
 });
+
+test("the selection bar moves the selection to the bin, and fits a narrow window", async ({ page }) => {
+  const tiles = page.locator(".library-grid .lib-tile");
+  const total = async () => (await (await page.request.get("/api/images?limit=1")).json()).total as number;
+  const before = await total();
+  await tiles.nth(0).click({ modifiers: ["ControlOrMeta"] });
+  await tiles.nth(1).click({ modifiers: ["ControlOrMeta"] });
+  const button = bar(page).getByRole("button", { name: "Move to Bin" });
+
+  for (const width of [1280, 760, 640]) {
+    await page.setViewportSize({ width, height: 800 });
+    const outer = (await bar(page).boundingBox())!;
+    const inner = (await button.boundingBox())!;
+    expect(inner.x).toBeGreaterThanOrEqual(outer.x);
+    expect(inner.x + inner.width).toBeLessThanOrEqual(outer.x + outer.width);
+    expect(outer.x).toBeGreaterThanOrEqual(0);
+    expect(outer.x + outer.width).toBeLessThanOrEqual(width);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button.click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Move to Bin" }).click();
+  await expect(bar(page)).toHaveCount(0);
+  expect(await total()).toBe(before - 2);
+});

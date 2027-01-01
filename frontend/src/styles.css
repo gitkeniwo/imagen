@@ -5701,6 +5701,9 @@ body.series-dragging, body.series-dragging * { cursor: grabbing !important; user
 }
 .selbar-count { font-weight: 650; white-space: nowrap; margin-right: var(--space-1); font-variant-numeric: tabular-nums; }
 .selbar .btn { white-space: nowrap; }
+.selbar .selbar-delete:not(:disabled) { background: var(--danger); color: #fff; }
+.selbar .selbar-delete:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 85%, #000); color: #fff; }
+.selbar .selbar-delete:disabled { color: var(--danger); opacity: 0.4; }
 /* A line break between the status and the actions when the bar wraps. */
 .selbar-sep { flex-basis: 100%; height: 0; }
 @container (min-width: 560px) {

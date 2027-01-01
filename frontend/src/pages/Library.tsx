@@ -1223,6 +1223,16 @@ export default function Library({
             onClick={() => setBatchEditIds([...selected])}
           />
         )}
+        {!picker && (
+          <IconButton
+            className="selbar-delete"
+            size="md"
+            icon="delete"
+            label={t("move_to_bin")}
+            disabled={none}
+            onClick={() => void removeMany([...selected])}
+          />
+        )}
       </div>
     </div>
   ) : null;
