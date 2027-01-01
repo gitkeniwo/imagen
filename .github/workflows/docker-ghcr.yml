@@ -27,6 +27,19 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Two images from one Dockerfile. The cloud one gets the same tags with a
+    # `-cloud` suffix (latest-cloud, sha-xxx-cloud, 1.2.3-cloud, 1.2-cloud).
+    # Each has its own gha cache scope so they don't overwrite each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: runtime
+            flavor: ''
+            cache-scope: buildkit # the gha default
+          - target: cloud
+            flavor: suffix=-cloud,onlatest=true
+            cache-scope: cloud
     permissions:
       contents: read
       # Only used when pushing (main / tags). Fork PRs get a read-only token
@@ -53,6 +66,7 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: ${{ matrix.flavor }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
@@ -63,9 +77,9 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          target: runtime
+          target: ${{ matrix.target }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.cache-scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache-scope }}

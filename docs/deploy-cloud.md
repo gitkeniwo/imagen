@@ -96,6 +96,14 @@ The repository `Dockerfile` has a dedicated `cloud` target (distinct from the de
 docker build --target cloud -t imagen:cloud .
 ```
 
+You can also skip the build and use the prebuilt image (`linux/amd64` only; on arm64, build it yourself as above):
+
+```bash
+docker pull ghcr.io/gitkeniwo/imagen:latest-cloud
+```
+
+Then use that name wherever this guide says `imagen:cloud`. `latest-cloud` moves with `main` and with releases, so pin a release tag (`X.Y.Z-cloud` or `X.Y-cloud`, published from 0.4.1 on) for a deployment you want to upgrade deliberately.
+
 ### 2. Prepare `.env`
 
 Copy `.env.example` to `.env`, lock down its permissions, and fill in your values:
