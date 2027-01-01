@@ -1,4 +1,10 @@
 import { generatedDate, isDefaultGeneratedName } from "./displayName";
+import type {
+  AuthenticationCredentialJSON,
+  RegistrationCredentialJSON,
+  WebAuthnCreationOptionsJSON,
+  WebAuthnRequestOptionsJSON,
+} from "./webauthn";
 
 // Thin fetch wrapper around the FastAPI backend.
 
@@ -201,6 +207,9 @@ export interface QueueTask extends TaskSpec {
   // Remote only: the connection dropped while this ran. The Mac keeps going;
   // the result is reconciled from history once the connection is back.
   interrupted?: boolean;
+  // Cloud only: paused on 429 daily_limit (no auto-retry; user resumes).
+  pausedReason?: "daily_limit" | null;
+  limitInfo?: { used?: number; limit?: number; resetsAt?: string } | null;
   message?: string | null;
   text?: string | null;
   rawFinish?: string | null;
@@ -299,7 +308,7 @@ export interface ManualGenerationBody {
 
 // Live progress of an in-flight generation (polled while a task is running).
 export interface TaskPhase {
-  phase: "sent" | "retrying" | "unknown";
+  phase: "sent" | "retrying" | "waiting" | "unknown";
   attempt?: number;
   code?: number | null;
   delay?: number;
@@ -474,6 +483,17 @@ export class ApiError extends Error {
   }
 }
 
+// Errors only the Mac app's local gateway sends (see the API notes: never 401,
+// which would send the app to the web sign-in page).
+export function isCloudGatewayDetail(detail: unknown): boolean {
+  return (
+    detail === "cloud_unreachable" ||
+    detail === "cloud_token_invalid" ||
+    detail === "cloud_version_mismatch" ||
+    detail === "cloud_library_mismatch"
+  );
+}
+
 async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let detail = res.statusText;
@@ -487,6 +507,26 @@ async function handle<T>(res: Response): Promise<T> {
     // LAN session expired or was revoked on the Mac: back to the code page.
     if (res.status === 401 && detail === "remote_auth_required") {
       location.href = "/login";
+    }
+    if (
+      res.status === 401 &&
+      detail === "auth_required" &&
+      location.pathname !== "/login" &&
+      location.pathname !== "/setup"
+    ) {
+      location.href = "/login";
+    }
+    if (
+      res.status === 403 &&
+      detail === "setup_required" &&
+      location.pathname !== "/setup"
+    ) {
+      location.href = "/setup";
+    }
+    // Mac app on a cloud library: let the connection state react at once
+    // instead of waiting for the next heartbeat.
+    if (isCloudGatewayDetail(detail)) {
+      window.dispatchEvent(new CustomEvent("imagen:cloud-error"));
     }
     throw new ApiError(detail, data, res.status);
   }
@@ -508,6 +548,11 @@ export interface LibraryInfo {
   history: number;
   // Opaque per-library id (a path hash). Namespaces the local composer draft.
   key: string;
+  // Mac app with a local library: the folder is in iCloud Drive.
+  icloud?: boolean;
+  // Mac app with a cloud library open.
+  library_id?: string;
+  url?: string | null;
   // Desktop only: recently opened libraries (current one excluded). `index`
   // is the shell's own list position used by imagen-action://open-recent/<n>.
   recent: {
@@ -636,9 +681,11 @@ async function runWaitLoop() {
       res = await handle<WaitResponse>(await fetch(`/api/generate/wait?${q.toString()}`));
       failures = 0;
     } catch (err) {
+      // The Mac app's gateway reports a dropped link as a 502, not a TypeError.
+      const dropped = !(err instanceof ApiError) || err.detail === "cloud_unreachable";
       // A dropped link fails these tasks as a dropped streaming request did
       // (App marks remote ones "interrupted"), after two quiet retries.
-      if (!(err instanceof ApiError) && ++failures < 3) {
+      if (dropped && ++failures < 3) {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
@@ -1332,7 +1379,17 @@ export const OUTPUT_FORMATS = [
 // Upper bound for "enqueue this task N times" (a retry group).
 export const MAX_TASK_ATTEMPTS = 20;
 
-// --- Remote (LAN) access ----------------------------------------------------
+// --- Remote (LAN) & Cloud session -------------------------------------------
+
+export type SessionKind = "local" | "cloud";
+export type CloudAuthType = "passkey" | "token" | "recovery" | "setup";
+
+export interface CloudAuthPrincipal {
+  type: CloudAuthType;
+  id: string;
+  name: string | null;
+  created_at: string | number;
+}
 
 export interface SessionInfo {
   remote: boolean;
@@ -1341,6 +1398,13 @@ export interface SessionInfo {
   // Opaque current-library identity; lets the heartbeat detect library
   // changes without running the full library summary query.
   library_key?: string | null;
+  kind?: SessionKind;
+  api_version?: number;
+  library_id?: string | null;
+  library_name?: string | null;
+  public_url?: string | null;
+  capabilities?: string[];
+  auth?: CloudAuthPrincipal | null;
   device: {
     name: string;
     created_at: number;
@@ -1486,3 +1550,383 @@ export const remoteApi = {
     );
   },
 };
+
+// --- Cloud authentication, storage & limits ---------------------------------
+
+export interface CloudAuthState {
+  setup_required: boolean;
+  library_name: string;
+}
+
+export interface CloudPasskey {
+  id: string;
+  name: string;
+  transports: string[] | null;
+  backed_up: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface CloudSessionItem {
+  id: string;
+  kind: "setup" | "passkey" | "recovery";
+  passkey_id: string | null;
+  name: string | null;
+  created_at: string;
+  expires_at: string;
+  last_seen_at: string | null;
+  is_current: boolean;
+}
+
+export interface CloudTokenItem {
+  id: string;
+  name: string;
+  last4: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+}
+
+export interface CreatedCloudToken extends CloudTokenItem {
+  token: string;
+}
+
+export interface CloudAccessInfo {
+  passkeys: CloudPasskey[];
+  sessions: CloudSessionItem[];
+  tokens: CloudTokenItem[];
+  current_session_id: string;
+  recovery_configured: boolean;
+}
+
+export interface StorageBucketCounts {
+  count: number;
+  bytes: number;
+}
+
+export interface LocalStorageInfo {
+  kind: "local";
+  path: string;
+  originals: StorageBucketCounts;
+  thumbs: StorageBucketCounts;
+  backups: StorageBucketCounts;
+  db_bytes: number;
+}
+
+// The local library a cloud library takes uploads from.
+export interface UploadBinding {
+  library_name: string;
+  host_name: string;
+  first_bound_at: string;
+  last_upload_at: string | null;
+  // Only when a local library asks: the recorded one is that library.
+  mine?: boolean;
+}
+
+export interface UploadSource {
+  single_source: boolean;
+  binding: UploadBinding | null;
+}
+
+export interface CloudStorageInfo {
+  kind: "cloud";
+  upload_source: UploadSource;
+  library_name: string;
+  public_url: string;
+  bucket: string;
+  endpoint: string;
+  region: string;
+  access_key_last4: string;
+  separate_backup_bucket: boolean;
+  originals: StorageBucketCounts;
+  thumbs: StorageBucketCounts;
+  db_bytes: number;
+  pending_deletes: StorageBucketCounts;
+  backup: {
+    status: string;
+    last_backup_at: string | null;
+    last_write_at: string | null;
+  };
+}
+
+export type StorageInfo = LocalStorageInfo | CloudStorageInfo;
+
+export interface CloudLimits {
+  daily_limit: number;
+  used_today: number;
+  resets_at: string;
+  concurrency: number;
+  running: number;
+  waiting: number;
+}
+
+export const cloudAuthApi = {
+  async state(): Promise<CloudAuthState> {
+    return handle(await fetch("/api/auth/state", { cache: "no-store" }));
+  },
+  async setupBegin(code: string): Promise<{ ok: true }> {
+    return handle(await fetch("/api/auth/setup/begin", jsonInit("POST", { code })));
+  },
+  async setupFinish(remember = false): Promise<{ ok: true }> {
+    return handle(await fetch("/api/auth/setup/finish", jsonInit("POST", { remember })));
+  },
+  async registerOptions(): Promise<{
+    challenge_id: string;
+    options: WebAuthnCreationOptionsJSON;
+  }> {
+    return handle(await fetch("/api/auth/register/options", jsonInit("POST")));
+  },
+  async registerVerify(
+    challenge_id: string,
+    credential: RegistrationCredentialJSON,
+    name?: string | null,
+  ): Promise<CloudPasskey> {
+    return handle(
+      await fetch(
+        "/api/auth/register/verify",
+        jsonInit("POST", { challenge_id, credential, name }),
+      ),
+    );
+  },
+  async loginOptions(): Promise<{
+    challenge_id: string;
+    options: WebAuthnRequestOptionsJSON;
+  }> {
+    return handle(await fetch("/api/auth/login/options", jsonInit("POST")));
+  },
+  async loginVerify(
+    challenge_id: string,
+    credential: AuthenticationCredentialJSON,
+    remember: boolean,
+  ): Promise<{ ok: true }> {
+    return handle(
+      await fetch(
+        "/api/auth/login/verify",
+        jsonInit("POST", { challenge_id, credential, remember }),
+      ),
+    );
+  },
+  async recoveryLogin(
+    code: string,
+    remember = false,
+  ): Promise<{ ok: true; recovery: true }> {
+    return handle(await fetch("/api/auth/recovery", jsonInit("POST", { code, remember })));
+  },
+  async regenerateRecovery(): Promise<{ code: string }> {
+    return handle(await fetch("/api/auth/recovery/regenerate", jsonInit("POST")));
+  },
+  async logout(): Promise<{ ok: true }> {
+    return handle(await fetch("/api/auth/logout", jsonInit("POST")));
+  },
+  async getAccess(): Promise<CloudAccessInfo> {
+    return handle(await fetch("/api/auth/access", { cache: "no-store" }));
+  },
+  async renamePasskey(id: string, name: string): Promise<CloudPasskey> {
+    return handle(
+      await fetch(`/api/auth/passkeys/${encodeURIComponent(id)}`, jsonInit("PATCH", { name })),
+    );
+  },
+  async deletePasskey(id: string): Promise<{ ok: true }> {
+    return handle(
+      await fetch(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    );
+  },
+  async revokeSession(id: string): Promise<{ ok: true }> {
+    return handle(
+      await fetch(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    );
+  },
+  async revokeOtherSessions(): Promise<{ ok: true; revoked: number }> {
+    return handle(await fetch("/api/auth/sessions?others=1", { method: "DELETE" }));
+  },
+  async createToken(
+    name: string,
+    expires_days: null | 90 | 365,
+  ): Promise<CreatedCloudToken> {
+    return handle(await fetch("/api/auth/tokens", jsonInit("POST", { name, expires_days })));
+  },
+  async revokeToken(id: string): Promise<{ ok: true }> {
+    return handle(
+      await fetch(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    );
+  },
+};
+
+export const storageApi = {
+  async get(): Promise<StorageInfo> {
+    return handle(await fetch("/api/storage", { cache: "no-store" }));
+  },
+  async test(): Promise<{ ok: true; latency_ms: number }> {
+    return handle(await fetch("/api/storage/test", { method: "POST" }));
+  },
+  async setSingleSource(value: boolean): Promise<UploadSource> {
+    return handle(await fetch("/api/storage/upload-source", jsonInit("PUT", { single_source: value })));
+  },
+  async setName(name: string): Promise<{ library_name: string }> {
+    return handle(await fetch("/api/storage/name", jsonInit("PATCH", { name })));
+  },
+};
+
+export const limitsApi = {
+  async get(): Promise<CloudLimits> {
+    return handle(await fetch("/api/limits", { cache: "no-store" }));
+  },
+  async setDailyLimit(daily_limit: number): Promise<CloudLimits> {
+    return handle(await fetch("/api/limits", jsonInit("PUT", { daily_limit })));
+  },
+};
+
+// --- Mac app: saved cloud libraries and their image cache --------------------
+// Answered by the local backend or gateway itself; never proxied to a server.
+
+export interface CloudLibrary {
+  id: string;
+  name: string;
+  url: string;
+  opened_at: string | number;
+  has_token: boolean;
+  cache_bytes: number;
+}
+
+export type CloudCheckStatus =
+  | "ok"
+  | "unauthorized"
+  | "unreachable"
+  | "not_imagen"
+  | "app_too_old"
+  | "server_too_old";
+
+export interface CloudCheck {
+  status: CloudCheckStatus;
+  library_id: string | null;
+  library_name: string | null;
+  api_version: number;
+  server_api_version: number | null;
+  images?: number;
+  history?: number;
+}
+
+export type CacheKind = "originals" | "thumbs";
+export type CacheLimitGb = 1 | 2 | 5 | 10 | null;
+export type CacheIdleDays = 7 | 30 | 90 | null;
+
+export interface CloudCacheSummary {
+  total_bytes: number;
+  by_kind: Record<CacheKind, { count: number; bytes: number }>;
+  by_library: { library_id: string; name: string; total_bytes: number }[];
+  disk: { total_bytes: number; free_bytes: number };
+  settings: { limit_gb: CacheLimitGb; max_idle_days: CacheIdleDays };
+}
+
+const libraryPath = (id: string) => `/api/cloud-libraries/${encodeURIComponent(id)}`;
+
+export const cloudLibraryApi = {
+  async list(): Promise<CloudLibrary[]> {
+    return handle(await fetch("/api/cloud-libraries", { cache: "no-store" }));
+  },
+  async check(url: string, token: string): Promise<CloudCheck> {
+    return handle(await fetch("/api/cloud-libraries/check", jsonInit("POST", { url, token })));
+  },
+  async add(url: string, token: string): Promise<CloudLibrary> {
+    return handle(await fetch("/api/cloud-libraries", jsonInit("POST", { url, token })));
+  },
+  async replaceToken(id: string, token: string): Promise<CloudLibrary> {
+    return handle(await fetch(`${libraryPath(id)}/token`, jsonInit("PUT", { token })));
+  },
+  async remove(id: string): Promise<{ ok: true; freed_bytes: number }> {
+    return handle(await fetch(libraryPath(id), { method: "DELETE" }));
+  },
+};
+
+// Copying the open local library to a cloud library (Mac app backend only).
+export interface CloudUploadCounts {
+  images: number;
+  generations: number;
+  drafts: number;
+  tags: number;
+  series: number;
+}
+
+export interface CloudUploadSkipped {
+  images: number;
+  generations: number;
+  drafts: number;
+}
+
+export interface CloudUploadSkippedFile {
+  id: number;
+  name: string;
+  file: string;
+  reason: "missing" | "unreadable" | "too_large" | "refused";
+}
+
+export interface CloudUploadPreview {
+  library_id: string;
+  library_name: string;
+  first: boolean;
+  since: string | null;
+  counts: CloudUploadCounts;
+  bytes: number;
+  up_to_date: boolean;
+  skipped: CloudUploadSkipped;
+  skipped_files?: CloudUploadSkippedFile[];
+  binding: UploadBinding | null;
+  single_source: boolean;
+  // The cloud takes uploads from another library only.
+  mismatch: boolean;
+}
+
+export interface CloudUploadStatus {
+  state: "idle" | "running" | "done" | "error" | "cancelled" | "interrupted";
+  phase: "preparing" | "uploading" | "committing" | null;
+  library_id: string | null;
+  library_name: string | null;
+  counts: CloudUploadCounts | null;
+  files_total: number;
+  files_done: number;
+  bytes_total: number;
+  bytes_done: number;
+  skipped: CloudUploadSkipped;
+  skipped_files?: CloudUploadSkippedFile[];
+  error: { code: string; update_side?: "local" | "cloud" } | null;
+}
+
+export const cloudUploadApi = {
+  async status(): Promise<CloudUploadStatus> {
+    return handle(await fetch("/api/cloud-upload", { cache: "no-store" }));
+  },
+  async preview(libraryId: string): Promise<CloudUploadPreview> {
+    return handle(await fetch("/api/cloud-upload/preview", jsonInit("POST", { library_id: libraryId })));
+  },
+  async start(libraryId: string): Promise<CloudUploadStatus> {
+    return handle(await fetch("/api/cloud-upload", jsonInit("POST", { library_id: libraryId })));
+  },
+  async cancel(): Promise<CloudUploadStatus> {
+    return handle(await fetch("/api/cloud-upload", { method: "DELETE" }));
+  },
+  async rebind(libraryId: string): Promise<{ binding: UploadBinding }> {
+    return handle(await fetch("/api/cloud-upload/rebind", jsonInit("POST", { library_id: libraryId })));
+  },
+};
+
+export const cloudCacheApi = {
+  async get(): Promise<CloudCacheSummary> {
+    return handle(await fetch("/api/cloud-cache", { cache: "no-store" }));
+  },
+  async update(
+    patch: Partial<CloudCacheSummary["settings"]>,
+  ): Promise<CloudCacheSummary> {
+    return handle(await fetch("/api/cloud-cache", jsonInit("PUT", patch)));
+  },
+  async clear(target: { kinds?: CacheKind[]; library?: string }): Promise<{ freed_bytes: number }> {
+    const q = new URLSearchParams();
+    if (target.kinds) q.set("kinds", target.kinds.join(","));
+    if (target.library) q.set("library", target.library);
+    return handle(await fetch(`/api/cloud-cache?${q.toString()}`, { method: "DELETE" }));
+  },
+};
+
+// Every generation this backend is running right now, LAN devices included.
+export async function desktopActivity(): Promise<{ generating: number }> {
+  return handle(await fetch("/api/desktop/activity", { cache: "no-store" }));
+}

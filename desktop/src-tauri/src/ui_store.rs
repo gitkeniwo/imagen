@@ -16,6 +16,7 @@ use tauri::{AppHandle, Manager};
 use crate::backend::BackendState;
 
 pub const UI_FILE: &str = "ui.json";
+pub const CLOUD_FILE: &str = "cloud.json";
 pub const UI_VERSION: u64 = 1;
 
 /// `ui.json` beside the desktop config, or `None` in data-dir test mode.
@@ -36,11 +37,43 @@ pub fn remote_path(app: &AppHandle) -> Option<PathBuf> {
         .and_then(|ui| ui.parent().map(|dir| dir.join("remote.json")))
 }
 
-/// `secrets.json` (Gemini API key, owned by the backend, mode 0600) beside the
-/// desktop config, or `None` in data-dir test mode.
+/// `secrets.json` (Gemini API key & cloud tokens, owned by the backend, mode 0600)
+/// beside the desktop config, or `None` in data-dir test mode.
 pub fn secrets_path(app: &AppHandle) -> Option<PathBuf> {
     ui_path(app)
         .and_then(|ui| ui.parent().map(|dir| dir.join("secrets.json")))
+}
+
+/// `cloud.json` (cloud library manifest, owned by the backend/gateway, read-only
+/// from Rust) beside the desktop config, or `None` in data-dir test mode.
+pub fn cloud_path(app: &AppHandle) -> Option<PathBuf> {
+    ui_path(app)
+        .and_then(|ui| ui.parent().map(|dir| dir.join(CLOUD_FILE)))
+}
+
+/// Disk cache directory for cloud media (`~/Library/Caches/com.gitkeniwo.imagen/cloud`
+/// in normal mode, or inside the temporary test directory in test mode — never
+/// touching the user's real `~/Library/Caches` during tests).
+pub fn cache_dir(app: &AppHandle) -> Option<PathBuf> {
+    let state = app.state::<BackendState>();
+    let config = state.config.read().unwrap_or_else(|p| p.into_inner());
+    if config.test_mode {
+        if let Some(config_path) = &config.config_path {
+            return config_path
+                .parent()
+                .map(|dir| dir.join("cache").join("cloud"));
+        }
+        return Some(config.log_dir.join("cache").join("cloud"));
+    }
+    // `~/Library/Caches/com.gitkeniwo.imagen` (`cache_dir()` would be the
+    // shared `~/Library/Caches`).
+    if let Ok(dir) = app.path().app_cache_dir() {
+        return Some(dir.join("cloud"));
+    }
+    app.path()
+        .home_dir()
+        .ok()
+        .map(|home| home.join("Library/Caches/com.gitkeniwo.imagen/cloud"))
 }
 
 /// The stored object when the file exists, parses, and has our version.

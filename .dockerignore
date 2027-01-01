@@ -19,3 +19,6 @@ backend/build/
 backend/dist/
 backend/build-desktop/
 **/*.spec
+backend/tests/
+backend/.pytest_cache/
+e2e/

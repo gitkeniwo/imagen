@@ -21,6 +21,7 @@ import { AttemptsStepper, ComposerParams, Switch } from "../components/ComposerC
 import { Button, IconButton } from "../components/ui/Button";
 import Icon from "../components/ui/Icon";
 import Sheet from "../components/ui/Sheet";
+import CloudIndicator from "../components/CloudIndicator";
 import { RemoteChip } from "../components/RemoteIndicator";
 import appIcon from "../assets/app-icon.png";
 import { useRemote } from "../remote";
@@ -55,6 +56,7 @@ export default function Generate({
   onSaveDraft,
   removeTask,
   abortTask,
+  resumeTask,
   clearDone,
   onReuseTask,
   onReuseGenerateTask,
@@ -92,6 +94,7 @@ export default function Generate({
   onSaveDraft: (task: TaskSpec) => Promise<boolean>;
   removeTask: (id: string) => void;
   abortTask: (id: string) => void;
+  resumeTask?: (id: string) => void;
   clearDone: () => void;
   onReuseTask: (task: QueueTask) => void;
   onReuseGenerateTask: (task: QueueTask) => void;
@@ -105,7 +108,8 @@ export default function Generate({
 }) {
   const { t } = useI18n();
   const [saveOpen, setSaveOpen] = useState(false);
-  const { conn, remote } = useRemote();
+  const { conn, remote, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
   const {
     enabled: enabledProviders,
     isReady,
@@ -243,7 +247,7 @@ export default function Generate({
         <header className="phone-head">
           <img className="phone-logo" src={appIcon} alt="" />
           <h1>{t("tab_generate")}</h1>
-          {remote && <RemoteChip />}
+          {isCloud ? <CloudIndicator /> : remote ? <RemoteChip /> : null}
           <Popover
             fixed
             align="end"
@@ -412,13 +416,19 @@ export default function Generate({
               />
               <div className="spacer" />
               {catalogLoaded && !isReady(provider) && (
-                <button
-                  type="button"
-                  className="provider-missing-link"
-                  onClick={openProviderSettings}
-                >
-                  {t("provider_not_set_up_link", { provider: providerLabel })}
-                </button>
+                isCloud ? (
+                  <span className="muted small cloud-no-gen-note">
+                    {t("cloud_no_credentials_banner")}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="provider-missing-link"
+                    onClick={openProviderSettings}
+                  >
+                    {t("provider_not_set_up_link", { provider: providerLabel })}
+                  </button>
+                )
               )}
               <Button icon="saveDraft" onClick={() => onSaveDraft(currentTask())} title={t("save_draft_hint")}>
                 {t("save_draft")}
@@ -429,7 +439,11 @@ export default function Generate({
                 aria-label={generateLabel}
                 onClick={submit}
                 disabled={!canSubmit}
-                title={t("submit_shortcut_hint")}
+                title={
+                  isCloud && catalogLoaded && !isReady(provider)
+                    ? t("cloud_no_credentials_banner")
+                    : t("submit_shortcut_hint")
+                }
               >
                 {generateLabel}
                 {conn !== "lost" && <kbd className="kbd">⌘↵</kbd>}
@@ -455,6 +469,7 @@ export default function Generate({
             queue={queue}
             onRemove={removeTask}
             onAbort={abortTask}
+            onResume={resumeTask}
             onClearDone={clearDone}
             onUseAsRef={useAsRef}
             trayIds={trayIds}
@@ -475,13 +490,19 @@ export default function Generate({
         <>
           <div className="phone-dock">
             {catalogLoaded && !isReady(provider) && (
-              <button
-                type="button"
-                className="phone-dock-note provider-missing-link"
-                onClick={openProviderSettings}
-              >
-                {t("provider_not_set_up_link", { provider: providerLabel })}
-              </button>
+              isCloud ? (
+                <span className="phone-dock-note muted small">
+                  {t("cloud_no_credentials_banner")}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="phone-dock-note provider-missing-link"
+                  onClick={openProviderSettings}
+                >
+                  {t("provider_not_set_up_link", { provider: providerLabel })}
+                </button>
+              )
             )}
             <AttemptsStepper attempts={attempts} setAttempts={setAttempts} />
             <button
@@ -490,7 +511,11 @@ export default function Generate({
               aria-label={generateLabel}
               onClick={submit}
               disabled={!canSubmit}
-              title={t("submit_shortcut_hint")}
+              title={
+                isCloud && catalogLoaded && !isReady(provider)
+                  ? t("cloud_no_credentials_banner")
+                  : t("submit_shortcut_hint")
+              }
             >
               <Icon name="generated" size="sm" />
               {generateLabel}
@@ -552,6 +577,7 @@ export default function Generate({
           queue={queue}
           onRemove={removeTask}
           onAbort={abortTask}
+          onResume={resumeTask}
           onClearDone={clearDone}
           onUseAsRef={useAsRef}
           trayIds={trayIds}

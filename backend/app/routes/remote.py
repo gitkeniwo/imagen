@@ -13,10 +13,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .. import remote
-from ..db import library_key
+from ..api_version import API_VERSION
+from ..cloud_config import get_cloud_config, is_cloud_mode
+from ..db import get_library_id, get_library_name, library_key
 from ..remote_gate import is_lan
 
 router = APIRouter(prefix="/api", tags=["remote"])
+session_router = APIRouter(prefix="/api", tags=["session"])
 
 
 def loopback_only(request: Request) -> None:
@@ -83,16 +86,51 @@ def logout(request: Request, response: Response):
     return {"ok": True}
 
 
-@router.get("/session")
+@session_router.get("/session")
 def session(request: Request):
-    """Who is asking: the local shell (remote=false) or a LAN device."""
-    if not is_lan(request.scope):
+    """Who is asking: the local shell (remote=false), a LAN device, or a cloud client."""
+    if is_cloud_mode():
+        cfg = get_cloud_config()
+        auth = request.scope.get("state", {}).get("cloud_auth")
+        auth_type = auth.get("type") if isinstance(auth, dict) else None
+        if auth_type == "passkey":
+            caps = ["manage_access", "edit_limits"]
+        elif auth_type == "recovery":
+            caps = ["manage_access"]
+        else:
+            caps = []
         return {
             "remote": False,
             "host_name": None,
             "device": None,
             "role": "owner",
             "library_key": library_key(),
+            "kind": "cloud",
+            "api_version": API_VERSION,
+            "library_id": get_library_id(),
+            "library_name": get_library_name(),
+            "public_url": cfg.public_url,
+            "capabilities": caps,
+            "auth": auth,
+        }
+    if not is_lan(request.scope):
+        caps = (
+            ["reveal_path", "open_library", "lan_access", "upload_to_cloud"]
+            if remote.is_desktop()
+            else []
+        )
+        return {
+            "remote": False,
+            "host_name": None,
+            "device": None,
+            "role": "owner",
+            "library_key": library_key(),
+            "kind": "local",
+            "api_version": API_VERSION,
+            "library_name": get_library_name(),
+            "public_url": None,
+            "capabilities": caps,
+            "auth": None,
         }
     sid = request.scope.get("state", {}).get("remote_session")
     device = None
@@ -113,6 +151,12 @@ def session(request: Request):
         "device": device,
         "role": current,
         "library_key": library_key(),
+        "kind": "local",
+        "api_version": API_VERSION,
+        "library_name": get_library_name(),
+        "public_url": None,
+        "capabilities": [],
+        "auth": None,
     }
 
 

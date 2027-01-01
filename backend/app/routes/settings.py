@@ -16,8 +16,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from .. import remote
-from ..db import DATA_DIR, get_conn, library_key
+from .. import cloud_transfer, remote
+from ..cloud_config import is_cloud_mode
+from ..db import DATA_DIR, get_conn, get_library_name, library_key
 from ..models import VertexConfig
 from ..provider_config import (
     DEFAULT_LOCATION, LOCATION_KEY, PROJECT_KEY, put_setting, read_vertex,
@@ -81,6 +82,11 @@ def _recent_libraries(current: Path) -> list[dict]:
     return out
 
 
+def _in_icloud_drive(path: Path) -> bool:
+    """Only the answer reaches the page: it warns against opening on two Macs."""
+    return path.is_relative_to((Path.home() / "Library" / "Mobile Documents").resolve())
+
+
 @router.get("/library")
 def get_library(request: Request):
     """Library location + summary for the Settings dialog.
@@ -98,6 +104,17 @@ def get_library(request: Request):
         ).fetchone()["c"]
     current = Path(DATA_DIR).resolve()
     key = library_key()
+    if is_cloud_mode():
+        return {
+            "path": "",
+            "name": get_library_name(),
+            "desktop": False,
+            "images": images["c"],
+            "bytes": images["b"],
+            "history": history,
+            "key": key,
+            "recent": [],
+        }
     current_role = role(request.scope)
     if current_role == "member":
         # Members never get to see (or switch) the Mac's library.
@@ -134,6 +151,7 @@ def get_library(request: Request):
         "path": str(DATA_DIR),
         "name": current.name,
         "desktop": bool(os.environ.get("IMAGEN_LIBRARY_MODE")),
+        "icloud": _in_icloud_drive(current),
         "images": images["c"],
         "bytes": images["b"],
         "history": history,
@@ -222,13 +240,15 @@ def switch_library(body: SwitchLibraryBody, request: Request):
 
     queued_mac = _activity()["queued_local"]
     running = remote.generating_total()
-    if not body.force and (running > 0 or queued_mac > 0):
+    uploading = cloud_transfer.uploading()
+    if not body.force and (running > 0 or queued_mac > 0 or uploading):
         return JSONResponse(
             {
                 "detail": "busy",
                 "running": running,
                 "running_by": running_by,
                 "queued_mac": queued_mac,
+                "uploading": uploading,
             },
             status_code=409,
         )

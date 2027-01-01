@@ -31,12 +31,12 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /mobile\.spec\.ts/,
+      testIgnore: /mobile\.spec\.ts|cloud-.*\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
     },
     {
       name: "webkit",
-      testIgnore: /mobile\.spec\.ts/,
+      testIgnore: /mobile\.spec\.ts|cloud-.*\.spec\.ts/,
       use: { ...devices["Desktop Safari"], viewport: { width: 1280, height: 800 } },
     },
     {
@@ -50,6 +50,12 @@ export default defineConfig({
         isMobile: true,
         hasTouch: true,
       },
+    },
+    {
+      // Chromium CDP Virtual Authenticator for cloud passkey/setup/web flows.
+      name: "cloud",
+      testMatch: /cloud-.*\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
     },
   ],
 });

@@ -250,6 +250,18 @@ pub fn menubar_require_code(app: AppHandle) {
 #[tauri::command]
 pub fn menubar_copy(app: AppHandle, what: String) -> Result<(), String> {
     let state = tray::state(&app);
+    // The address comes from cloud.json, not from the page.
+    if what == "cloud" {
+        let url = state
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.get("url"))
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| "No cloud address".to_string())?;
+        copy_to_clipboard(url);
+        return Ok(());
+    }
     let status = state
         .status
         .as_ref()

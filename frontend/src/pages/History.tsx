@@ -20,6 +20,7 @@ import { useImageRecordActions } from "../components/ImageRecordActions";
 import { useToast } from "../components/Toast";
 import { copyText } from "../clipboard";
 import { useRemote } from "../remote";
+import CloudIndicator from "../components/CloudIndicator";
 import { RemoteChip } from "../components/RemoteIndicator";
 import Icon from "../components/ui/Icon";
 import appIcon from "../assets/app-icon.png";
@@ -114,7 +115,8 @@ export default function History({
   const { isReady, providers } = useProviders();
   const toast = useToast();
   const { open: openContextMenu } = useContextMenu();
-  const { remote } = useRemote();
+  const { remote, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState<number | null>(null);
   const [kindFilter, setKindFilter] = useState<"vertex" | "manual" | null>(null);
@@ -809,7 +811,7 @@ export default function History({
           <h1>
             {t("tab_history")} <span>{total}</span>
           </h1>
-          {remote && <RemoteChip />}
+          {isCloud ? <CloudIndicator /> : remote ? <RemoteChip /> : null}
         </div>
       )}
       <div className="history-toolbar" ref={stickyRef}>

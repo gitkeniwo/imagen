@@ -4,6 +4,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -21,8 +22,59 @@ THUMBS_DIR = DATA_DIR / "thumbs"
 DB_PATH = DATA_DIR / "app.db"
 
 
+def _ensure_library_id(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'library_id'"
+    ).fetchone()
+    if row and row["value"]:
+        return row["value"]
+    lib_id = str(uuid.uuid4())
+    conn.execute(
+        """INSERT INTO settings (key, value) VALUES ('library_id', ?)
+           ON CONFLICT(key) DO UPDATE SET
+               value = CASE WHEN value IS NULL OR value = '' THEN excluded.value ELSE value END""",
+        (lib_id,),
+    )
+    return conn.execute(
+        "SELECT value FROM settings WHERE key = 'library_id'"
+    ).fetchone()["value"]
+
+
+def get_library_id() -> str:
+    """Return the persistent UUID4 identity for this library."""
+    with get_conn() as conn:
+        return _ensure_library_id(conn)
+
+
+def get_library_name() -> str:
+    """Return the display name of this library."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'library_name'"
+        ).fetchone()
+        if row and row["value"]:
+            return row["value"]
+    return DATA_DIR.name or "Imagen"
+
+
+def set_library_name(name: str) -> str:
+    """Persist a non-empty display name for this library."""
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("Library name cannot be empty")
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO settings (key, value) VALUES ('library_name', ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (cleaned,),
+        )
+    return cleaned
+
+
 def library_key() -> str:
     """Opaque, cache-safe identity for the currently open library."""
+    if os.environ.get("IMAGEN_MODE") == "cloud":
+        return hashlib.sha256(get_library_id().encode("utf-8")).hexdigest()[:16]
     return hashlib.sha256(str(DATA_DIR.resolve()).encode("utf-8")).hexdigest()[:16]
 
 SCHEMA = """
@@ -323,6 +375,7 @@ def init_storage() -> None:
         conn.executescript(SCHEMA)
         _migrate(conn)
         conn.executescript(INDEXES)
+        _ensure_library_id(conn)
         # Only after every step above succeeded: app.library reads this to
         # tell a library that still needs migrating (back up first, before
         # this runs) from one that does not (back up in the background).

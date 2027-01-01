@@ -14,14 +14,23 @@ import Segmented from "./ui/Segmented";
 import RemoteSettings from "./RemoteSettings";
 import { useRemote } from "../remote";
 import { useBackLayer } from "../backStack";
+import CloudAccessSettings from "./CloudAccessSettings";
+import CloudStorageSettings from "./CloudStorageSettings";
 import ProvidersSettings from "./ProvidersSettings";
 import RoleBadge from "./ui/RoleBadge";
 import { useConfirm } from "./ConfirmDialog";
 import { useToast } from "./Toast";
 import LibrarySwitching from "./LibrarySwitching";
 import { shellAction } from "../shell";
+import CacheSettings from "./cloud/CacheSettings";
+import CloudAppStorageSettings from "./cloud/CloudAppStorageSettings";
+import LocalStorageSettings from "./cloud/LocalStorageSettings";
+import RecentLibraries from "./cloud/RecentLibraries";
+import RemotePaused from "./cloud/RemotePaused";
+import { hostOf } from "./cloud/format";
+import { type QueueCounts, uploadRunning } from "./cloud/useSwitchConfirm";
 
-type Section = "library" | "providers" | "prefs" | "remote" | "device";
+type Section = "library" | "storage" | "providers" | "prefs" | "remote" | "device" | "cloudAccess";
 export type SettingsSection =
   | Section
   | "vertex"
@@ -29,10 +38,12 @@ export type SettingsSection =
 
 const SECTIONS: { id: Section; icon: IconName; label: string }[] = [
   { id: "library", icon: "libraryFolder", label: "settings_section_library" },
-  { id: "providers", icon: "cloud", label: "settings_section_providers" },
+  { id: "storage", icon: "hardDrive", label: "settings_section_storage" },
+  { id: "providers", icon: "plug", label: "settings_section_providers" },
   { id: "prefs", icon: "preferences", label: "settings_section_prefs" },
   { id: "remote", icon: "radio", label: "settings_section_remote" },
   { id: "device", icon: "tablet", label: "settings_section_device" },
+  { id: "cloudAccess", icon: "shield", label: "settings_section_cloud_access" },
 ];
 
 function fmtBytes(n: number): string {
@@ -47,7 +58,9 @@ export default function SettingsModal({
   undoSeconds,
   setUndoSeconds,
   initialSection = "library",
+  queue,
 }: {
+  queue: QueueCounts;
   initialSection?: SettingsSection;
   onClose: () => void;
   onSaved: () => void;
@@ -55,7 +68,7 @@ export default function SettingsModal({
   setUndoSeconds: (n: number) => void;
 }) {
   const { t, lang, setLang } = useI18n();
-  const { remote, hostName, device, role, signOut } = useRemote();
+  const { remote, hostName, device, role, signOut, session, cloudApp } = useRemote();
   const askConfirm = useConfirm();
   const toast = useToast();
   const initial = (() => {
@@ -70,9 +83,13 @@ export default function SettingsModal({
     return { section: initialSection as Section, provider: undefined };
   })();
   const [section, setSection] = useState<Section>(initial.section);
+  // Storage › Cached images is a page of its own inside the section.
+  const [cacheOpen, setCacheOpen] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   // The menubar popover can ask for another section while the modal is already
   // open (window event -> App state). The prop only changes on that request.
   useEffect(() => {
+    setCacheOpen(false);
     if (initialSection === "vertex" || initialSection.startsWith("providers")) {
       setSection("providers");
     } else {
@@ -91,6 +108,7 @@ export default function SettingsModal({
   // A switch owns the page until it reloads. Returning false vetoes the
   // browser/iOS back gesture and keeps this history layer in place.
   useBackLayer(true, () => (switching ? false : onClose()));
+  useBackLayer(cacheOpen, () => setCacheOpen(false));
 
   useEffect(() => {
     api.getLibrary().then(setLibrary).catch(() => setLibrary(null));
@@ -116,7 +134,15 @@ export default function SettingsModal({
     };
   }, [picking]);
 
-  const pick = (action: string) => {
+  const pick = async (action: string) => {
+    if (!cloudApp && (await uploadRunning())) {
+      const ok = await askConfirm({
+        title: t("settings_switch_library"),
+        message: t("switch_upload"),
+        confirmLabel: t("library_switch"),
+      });
+      if (!ok) return;
+    }
     setPicking(true);
     shellAction(action);
   };
@@ -172,17 +198,25 @@ export default function SettingsModal({
             running?: number;
             running_by?: { device: string; n: number }[];
             queued_mac?: number;
+            uploading?: boolean;
           };
           const by = (busy.running_by ?? [])
             .map((item) => t("library_switch_busy_by", { device: item.device, n: item.n }))
             .join(t("library_switch_busy_join"));
           const proceed = await askConfirm({
             title: t("library_switch_confirm_t", { name: recent.name }),
-            message: t("library_switch_busy_b", {
-              running: busy.running ?? 0,
-              by: by || "—",
-              queued: busy.queued_mac ?? 0,
-            }),
+            message: [
+              busy.running || busy.queued_mac
+                ? t("library_switch_busy_b", {
+                    running: busy.running ?? 0,
+                    by: by || "—",
+                    queued: busy.queued_mac ?? 0,
+                  })
+                : "",
+              busy.uploading ? t("library_switch_upload_b") : "",
+            ]
+              .filter(Boolean)
+              .join(t("sentence_join")),
             confirmLabel: t("library_switch_cancel_and_go"),
             cancelLabel: t("library_switch_wait"),
             danger: true,
@@ -198,12 +232,28 @@ export default function SettingsModal({
     await send(false);
   };
 
+  const isCloud = session?.kind === "cloud";
+  const canSwitchLibrary = session?.capabilities?.includes("switch_library") ?? false;
+  const isCloudWeb = isCloud && !canSwitchLibrary;
+  const canManageCloudAccess =
+    isCloud && (session?.capabilities?.includes("manage_access") ?? false);
+
   // Remote devices get the device page instead of host-only management; the
   // host window shows the remote-access page only when the backend supports it.
-  const sections = SECTIONS.filter((s) =>
-    remote ? s.id !== "remote" : s.id === "device" ? false : s.id !== "remote" || library?.desktop,
-  );
-  const current = SECTIONS.find((s) => s.id === section)!;
+  // Cloud web sessions hide Library (non-switchable) and show Storage + Cloud access.
+  const sections = SECTIONS.filter((s) => {
+    if (remote) return s.id !== "remote" && s.id !== "cloudAccess" && s.id !== "storage";
+    if (s.id === "device") return false;
+    if (s.id === "library") return !isCloudWeb;
+    if (s.id === "storage") return isCloud || Boolean(library?.desktop);
+    if (s.id === "cloudAccess") return canManageCloudAccess;
+    if (s.id === "remote") return cloudApp || (!isCloud && Boolean(library?.desktop));
+    return true;
+  });
+  const activeSection = sections.some((s) => s.id === section)
+    ? section
+    : (sections[0]?.id ?? "library");
+  const current = SECTIONS.find((s) => s.id === activeSection) ?? SECTIONS[0];
 
   return (
     <div
@@ -223,8 +273,11 @@ export default function SettingsModal({
               key={s.id}
               type="button"
               className="settings-nav-item"
-              aria-current={section === s.id ? "page" : undefined}
-              onClick={() => setSection(s.id)}
+              aria-current={activeSection === s.id ? "page" : undefined}
+              onClick={() => {
+                setSection(s.id);
+                setCacheOpen(false);
+              }}
             >
               <Icon name={s.icon} size="sm" />
               {t(s.label)}
@@ -234,7 +287,20 @@ export default function SettingsModal({
 
         <div className="settings-main">
           <div className="settings-head">
-            <h3>{t(current.label)}</h3>
+            {activeSection === "storage" && cacheOpen ? (
+              <>
+                <IconButton
+                  icon="prev"
+                  size="md"
+                  label={t("cache_back")}
+                  className="cl-back"
+                  onClick={() => setCacheOpen(false)}
+                />
+                <h3>{t("cache_title")}</h3>
+              </>
+            ) : (
+              <h3>{t(current.label)}</h3>
+            )}
             {remote && <RoleBadge role={role} />}
             <IconButton
               icon="close"
@@ -245,13 +311,13 @@ export default function SettingsModal({
             />
           </div>
 
-          {section === "library" && remote && role === "member" && (
+          {activeSection === "library" && remote && role === "member" && (
             <div className="settings-body">
               <div className="rm-callout lock"><Icon name="lock" size="sm" /><span>{t("remote_lib_lock")}</span></div>
             </div>
           )}
 
-          {section === "library" && remote && role === "admin" && (
+          {activeSection === "library" && remote && role === "admin" && (
             <div className="settings-body">
               <div className="settings-lib-card">
                 <span className="settings-lib-icon"><Icon name="libraryFolder" /></span>
@@ -311,16 +377,18 @@ export default function SettingsModal({
             </div>
           )}
 
-          {section === "library" && !remote && (
+          {activeSection === "library" && !remote && (
             <div className="settings-body">
               <div className="settings-lib-card">
-                <span className="settings-lib-icon"><Icon name="libraryFolder" /></span>
+                <span className="settings-lib-icon"><Icon name={cloudApp ? "cloud" : "libraryFolder"} /></span>
                 <div className="settings-lib-text">
                   <span className="settings-lib-name">
                     {library?.name || "—"}
                     <span className="settings-lib-current">{t("settings_library_current")}</span>
                   </span>
-                  <span className="settings-mono" title={library?.path}>{library?.path ?? "—"}</span>
+                  <span className="settings-mono" title={cloudApp ? (library?.url ?? "") : library?.path}>
+                    {cloudApp ? hostOf(library?.url ?? "") : (library?.path ?? "—")}
+                  </span>
                   {library && (
                     <span className="muted small">
                       {t("settings_library_summary", {
@@ -331,18 +399,29 @@ export default function SettingsModal({
                     </span>
                   )}
                 </div>
-                {library?.desktop && (
+                {cloudApp ? (
+                  <Button size="sm" icon="openSeries" onClick={() => shellAction("open-cloud-web")}>
+                    {t("storage_open_browser")}
+                  </Button>
+                ) : library?.desktop && (
                   <Button size="sm" onClick={() => shellAction("reveal-library")}>
                     {t("settings_reveal_library")}
                   </Button>
                 )}
               </div>
 
+              {!cloudApp && library?.icloud && (
+                <div className="rm-callout info">
+                  <Icon name="info" size="sm" />
+                  <span>{t("library_icloud_hint")}</span>
+                </div>
+              )}
+
               {library?.desktop ? (
                 <>
                   <div className="settings-group">
                     <h4>{t("settings_switch_library")}</h4>
-                    <div className="settings-options">
+                    <div className="settings-options three">
                       <button type="button" className="settings-option" disabled={picking} onClick={() => pick("open-library")}>
                         <Icon name="openFolder" />
                         <span>
@@ -355,6 +434,13 @@ export default function SettingsModal({
                         <span>
                           <b>{t("library_create")}</b>
                           <span className="muted small">{t("library_create_desc")}</span>
+                        </span>
+                      </button>
+                      <button type="button" className="settings-option" disabled={picking} onClick={() => setConnecting(true)}>
+                        <Icon name="cloud" />
+                        <span>
+                          <b>{t("library_connect")}</b>
+                          <span className="muted small">{t("library_connect_desc")}</span>
                         </span>
                       </button>
                     </div>
@@ -401,32 +487,14 @@ export default function SettingsModal({
                     )}
                   </div>
 
-                  {library.recent.length > 0 && (
-                    <div className="settings-group">
-                      <h4>{t("library_recent")}</h4>
-                      <div className="settings-recent">
-                        {library.recent.map((r) => (
-                          <div key={r.index} className="settings-recent-row">
-                            <Icon name="libraryFolder" size="sm" />
-                            <span className="settings-recent-text">
-                              <span>{r.name}</span>
-                              <span className="settings-mono" title={r.path}>{r.path}</span>
-                            </span>
-                            <span className="muted small">
-                              {r.exists ? when(r.opened_at) : t("library_recent_missing")}
-                            </span>
-                            <Button
-                              size="sm"
-                              disabled={!r.exists || picking}
-                              onClick={() => shellAction(`open-recent/${r.index}`)}
-                            >
-                              {t("library_recent_open")}
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <RecentLibraries
+                    recent={library.recent}
+                    queue={queue}
+                    picking={picking}
+                    connecting={connecting}
+                    onCloseConnect={() => setConnecting(false)}
+                    when={when}
+                  />
                   <p className="muted small m-0 settings-note">{t("settings_library_switch_note")}</p>
                 </>
               ) : (
@@ -435,7 +503,14 @@ export default function SettingsModal({
             </div>
           )}
 
-          {section === "providers" && (
+          {activeSection === "storage" && (
+            cacheOpen ? <CacheSettings />
+              : cloudApp ? <CloudAppStorageSettings onManageCache={() => setCacheOpen(true)} />
+              : isCloud ? <CloudStorageSettings />
+              : <LocalStorageSettings queue={queue} onManageCache={() => setCacheOpen(true)} />
+          )}
+
+          {activeSection === "providers" && (
             <ProvidersSettings
               initialProvider={
                 initial.provider && isProviderId(initial.provider)
@@ -446,7 +521,7 @@ export default function SettingsModal({
             />
           )}
 
-          {section === "prefs" && (
+          {activeSection === "prefs" && (
             <div className="settings-body settings-prefs">
               <div className="settings-pref-row">
                 <span className="settings-pref-label">{t("settings_language")}</span>
@@ -495,9 +570,12 @@ export default function SettingsModal({
             </div>
           )}
 
-          {section === "remote" && !remote && <RemoteSettings />}
+          {activeSection === "remote" && !remote && !isCloud && <RemoteSettings />}
+          {activeSection === "remote" && cloudApp && <RemotePaused />}
 
-          {section === "device" && remote && (
+          {activeSection === "cloudAccess" && canManageCloudAccess && <CloudAccessSettings />}
+
+          {activeSection === "device" && remote && (
             <div className="settings-body">
               <div className="rm-card">
                 <span className="rm-card-icon"><Icon name="tablet" /></span>

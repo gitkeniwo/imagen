@@ -51,7 +51,7 @@ say "frontend: install + build"
 ) || fail "frontend build"
 
 say "backend: uv sync"
-(cd "$ROOT/backend" && uv sync --frozen) || fail "uv sync"
+(cd "$ROOT/backend" && uv sync --frozen --group dev --group cloud) || fail "uv sync"
 
 say "e2e: install packages"
 (

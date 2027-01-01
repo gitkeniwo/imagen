@@ -7,8 +7,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { queueCounts } from "./queueReport";
 import {
   api,
+  ApiError,
   desktopApi,
   DraftBody,
   ImageRow,
@@ -34,6 +36,7 @@ import SettingsModal, {
   type SettingsSection,
 } from "./components/SettingsModal";
 import RemoteIndicator, { RemoteChip } from "./components/RemoteIndicator";
+import CloudIndicator from "./components/CloudIndicator";
 import { useRemote } from "./remote";
 import AddHistoryModal from "./components/AddHistoryModal";
 import UsageDashboard from "./components/UsageDashboard";
@@ -78,8 +81,11 @@ export interface Prefill {
 // each (api.generate submits detached and shares one wait long-poll), so the
 // cap is about quota, not the browser's ~6 connections per origin.
 const CONCURRENCY_KEY = "imagen-max-concurrency";
+const CLOUD_CONCURRENCY_KEY = "imagen-server-concurrency";
 const DEFAULT_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 5;
+const CLOUD_DEFAULT_CONCURRENCY = 10;
+const CLOUD_MAX_CONCURRENCY = 10;
 // "Undo send" window: a submitted task counts down this many seconds before the
 // request is actually dispatched to Vertex. Cancelling within the window is a
 // guaranteed no-charge (nothing was sent). 0 = send immediately.
@@ -127,6 +133,13 @@ function initialConcurrency() {
   return Number.isInteger(v) && v >= 1 && v <= MAX_CONCURRENCY
     ? v
     : DEFAULT_CONCURRENCY;
+}
+
+function initialCloudConcurrency() {
+  const v = Number(localStorage.getItem(CLOUD_CONCURRENCY_KEY));
+  return Number.isInteger(v) && v >= 1 && v <= CLOUD_MAX_CONCURRENCY
+    ? v
+    : CLOUD_DEFAULT_CONCURRENCY;
 }
 
 function initialUndoSeconds() {
@@ -185,14 +198,21 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsSection, setSettingsSection] =
     useState<SettingsSection>("library");
-  const { remote, conn, reportNetworkError } = useRemote();
+  const { remote, conn, reportNetworkError, session, cloudIssue } = useRemote();
+  const isCloud = session?.kind === "cloud";
+  const canSwitchLibrary = session?.capabilities?.includes("switch_library") ?? false;
+  const isCloudWeb = isCloud && !canSwitchLibrary;
   const [showAddHistory, setShowAddHistory] = useState(false);
   // Bumped by panels whose item totals change without a data refresh (drafts).
   const [countsVersion, setCountsVersion] = useState(0);
   const bumpCounts = useCallback(() => setCountsVersion((v) => v + 1), []);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [queue, setQueue] = useState<QueueTask[]>([]);
-  const [concurrency, setConcurrency] = useState(initialConcurrency);
+  const [localConcurrency, setLocalConcurrency] = useState(initialConcurrency);
+  const [cloudConcurrency, setCloudConcurrency] = useState(initialCloudConcurrency);
+  const concurrency = isCloud ? cloudConcurrency : localConcurrency;
+  const setConcurrency = isCloud ? setCloudConcurrency : setLocalConcurrency;
+  const maxConcurrency = isCloud ? CLOUD_MAX_CONCURRENCY : MAX_CONCURRENCY;
   const [undoSeconds, setUndoSeconds] = useState(initialUndoSeconds);
   // Bumped once when the earliest undo-send countdown elapses, so the
   // processor re-evaluates exactly then. The visible per-card countdown ticks
@@ -273,13 +293,18 @@ export default function App() {
     [removeFromTray],
   );
 
-  // Back from a dropped link: results the Mac finished meanwhile are already in
+  // Back from a dropped link: results finished meanwhile are already in
   // History, so reload the panels.
   const prevConn = useRef(conn);
   useEffect(() => {
     if (prevConn.current === "lost" && conn === "ok") bumpData();
     prevConn.current = conn;
   }, [conn, bumpData]);
+  useEffect(() => {
+    const onRecovered = () => bumpData();
+    window.addEventListener("imagen:connection-recovered", onRecovered);
+    return () => window.removeEventListener("imagen:connection-recovered", onRecovered);
+  }, [bumpData]);
   const consumePrefill = useCallback(() => setPrefill(null), []);
 
   // --- Desktop shell bridge -------------------------------------------------
@@ -309,9 +334,9 @@ export default function App() {
     };
   }, [remote]);
 
-  const queuedCount = queue.filter((task) => task.status === "pending").length;
-  const runningCount = queue.filter(
-    (task) => task.status === "running" || task.status === "cancelling",
+  const { queued: queuedCount, running: runningCount } = queueCounts(queue);
+  const waitingCount = queue.filter(
+    (task) => task.status === "running" && task.phase?.phase === "waiting",
   ).length;
   // Latest values for the heartbeat interval, which must not re-arm on change.
   const clientState = useRef({ queued: 0, running: 0, lang });
@@ -350,7 +375,9 @@ export default function App() {
       const providerMatch = /^providers:(vertex|gemini)$/.test(detail);
       if (
         detail !== "library" &&
+        detail !== "storage" &&
         detail !== "remote" &&
+        detail !== "cloudAccess" &&
         detail !== "providers" &&
         detail !== "vertex" &&
         !providerMatch
@@ -543,8 +570,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(CONCURRENCY_KEY, String(concurrency));
-  }, [concurrency]);
+    localStorage.setItem(CONCURRENCY_KEY, String(localConcurrency));
+  }, [localConcurrency]);
+
+  useEffect(() => {
+    localStorage.setItem(CLOUD_CONCURRENCY_KEY, String(cloudConcurrency));
+  }, [cloudConcurrency]);
 
   useEffect(() => {
     localStorage.setItem(UNDO_SECONDS_KEY, String(undoSeconds));
@@ -649,6 +680,22 @@ export default function App() {
     [removeTask],
   );
 
+  const resumeTask = useCallback((id: string) => {
+    setQueue((q) =>
+      q.map((t) =>
+        t.id === id
+          ? {
+              ...t,
+              status: "pending" as const,
+              pausedReason: null,
+              limitInfo: null,
+              dispatchAt: Date.now(),
+            }
+          : t,
+      ),
+    );
+  }, []);
+
   const clearDone = useCallback(() => {
     setQueue((q) => {
       const kept = q.filter((t) => t.status === "pending" || isActive(t.status));
@@ -670,13 +717,14 @@ export default function App() {
     const running = queue.filter((t) => isActive(t.status)).length;
     const slots = concurrency - running;
     if (slots <= 0) return;
-    // Remote device with the Mac unreachable: hold the queue until it's back.
-    if (remote && conn === "lost") return;
+    // Remote / cloud client with link offline: hold the queue until it's back.
+    if ((remote || isCloud) && (conn === "lost" || cloudIssue)) return;
 
     const nextTasks = queue
       .filter(
         (t) =>
           t.status === "pending" &&
+          !t.pausedReason &&
           !startedRef.current.has(t.id) &&
           t.dispatchAt <= Date.now(),
       )
@@ -762,13 +810,42 @@ export default function App() {
           });
         })
         .catch((err) => {
-          // A thrown error is a non-success outcome: mark this task failed and
-          // leave still-pending opted-in tasks alone so a later success can
-          // still skip them.
           startedRef.current.delete(task.id);
+          if (
+            err instanceof ApiError &&
+            err.status === 429 &&
+            err.detail === "daily_limit"
+          ) {
+            const data = (err.data ?? {}) as {
+              used?: number;
+              limit?: number;
+              resets_at?: string;
+            };
+            setQueue((q) =>
+              q.map((t) =>
+                t.id === task.id
+                  ? {
+                      ...t,
+                      status: "pending" as const,
+                      pausedReason: "daily_limit" as const,
+                      limitInfo: {
+                        used: data.used,
+                        limit: data.limit,
+                        resetsAt: data.resets_at,
+                      },
+                    }
+                  : t,
+              ),
+            );
+            return;
+          }
           // fetch() rejects with a TypeError when the link drops. On a remote
-          // device the Mac may still be generating, so say so instead of failing.
-          const interrupted = remote && (err instanceof TypeError || err instanceof SyntaxError);
+          // or cloud client the server keeps going, so say so instead of failing.
+          const interrupted =
+            (remote || isCloud) &&
+            (err instanceof TypeError ||
+              err instanceof SyntaxError ||
+              (err instanceof ApiError && err.detail === "cloud_unreachable"));
           if (interrupted) reportNetworkError();
           setQueue((q) =>
             q.map((t) =>
@@ -777,14 +854,20 @@ export default function App() {
                     ...t,
                     status: "error" as const,
                     interrupted,
-                    message: interrupted ? translate("remote_interrupted_msg") : (err as Error).message,
+                    message: interrupted
+                      ? translate(isCloud ? "cloud_interrupted_msg" : "remote_interrupted_msg")
+                      : err instanceof ApiError && err.detail === "cloud_token_invalid"
+                        ? translate("cloud_err_token")
+                        : err instanceof ApiError && err.detail === "cloud_version_mismatch"
+                          ? translate("cloud_err_version")
+                          : (err as Error).message,
                   } as QueueTask
                 : t,
             ),
           );
         });
     });
-  }, [queue, dispatchTick, concurrency, remote, conn, reportNetworkError]);
+  }, [queue, dispatchTick, concurrency, remote, isCloud, conn, cloudIssue, reportNetworkError]);
 
   // Reuse replaces the current workspace's prompt and references, and files
   // the workspace under the record's series (a record without one keeps the
@@ -822,9 +905,13 @@ export default function App() {
       const fitted = fitReused(task.provider, task.model);
       // Same rule as queueing a draft: never queue for a provider that can't run.
       if (!isReady(fitted.provider)) {
-        toast(t("queue_need_config", {
-          provider: providerInfo(fitted.provider)?.label ?? PROVIDER_LABELS[fitted.provider],
-        }));
+        toast(
+          isCloud
+            ? t("cloud_no_credentials_banner")
+            : t("queue_need_config", {
+                provider: providerInfo(fitted.provider)?.label ?? PROVIDER_LABELS[fitted.provider],
+              }),
+        );
         return;
       }
       enqueue({
@@ -841,7 +928,7 @@ export default function App() {
       });
       if (task.seriesId) updateDraft({ seriesId: task.seriesId });
     },
-    [enqueue, fitReused, isReady, providerInfo, t, toast, updateDraft],
+    [enqueue, fitReused, isCloud, isReady, providerInfo, t, toast, updateDraft],
   );
 
   // Re-run a history record as-is (its live inputs, default format/no tags).
@@ -1174,7 +1261,16 @@ export default function App() {
               onClose={closeWorkspace}
             />
             <div className="spacer" />
-            {remote ? (
+            {isCloud ? (
+              <CloudIndicator
+                runningCount={runningCount}
+                waitingCount={waitingCount}
+                onOpenSettings={(section) => {
+                  setSettingsSection(section);
+                  setShowSettings(true);
+                }}
+              />
+            ) : remote ? (
               <RemoteChip />
             ) : (
               <RemoteIndicator
@@ -1205,13 +1301,19 @@ export default function App() {
             <button
               className="topbar-btn"
               onClick={() => {
-                setSettingsSection(anyReady === false ? "providers" : "library");
+                setSettingsSection(
+                  !isCloud && anyReady === false
+                    ? "providers"
+                    : isCloudWeb
+                      ? "storage"
+                      : "library",
+                );
                 setShowSettings(true);
               }}
-              title={anyReady !== false ? t("settings") : t("set_api_key")}
-              aria-label={anyReady !== false ? t("settings") : t("set_api_key")}
+              title={isCloud || anyReady !== false ? t("settings") : t("set_api_key")}
+              aria-label={isCloud || anyReady !== false ? t("settings") : t("set_api_key")}
             >
-              {anyReady !== false ? (
+              {isCloud || anyReady !== false ? (
                 <><Icon name="settings" /> <span className="topbar-label">{t("settings")}</span></>
               ) : (
                 <><Icon name="warning" /> <span className="topbar-label">{t("set_api_key")}</span></>
@@ -1220,7 +1322,9 @@ export default function App() {
           </header>
           <main className="main-panel">
             {anyReady === false && (
-              <div className="panel notice error">{t("no_key_warning")}</div>
+              <div className={`panel notice ${isCloud ? "info" : "error"}`}>
+                {isCloud ? t("cloud_no_credentials_banner") : t("no_key_warning")}
+              </div>
             )}
             <Generate
               tray={tray}
@@ -1249,6 +1353,7 @@ export default function App() {
               onSaveDraft={saveTaskAsDraft}
               removeTask={removeTask}
               abortTask={abortTask}
+              resumeTask={resumeTask}
               clearDone={clearDone}
               onReuseTask={reuseTask}
               onReuseGenerateTask={reuseGenerateTask}
@@ -1257,7 +1362,7 @@ export default function App() {
               onOpenViewer={openViewer}
               concurrency={concurrency}
               setConcurrency={setConcurrency}
-              maxConcurrency={MAX_CONCURRENCY}
+              maxConcurrency={maxConcurrency}
             />
           </main>
         </div>
@@ -1342,6 +1447,7 @@ export default function App() {
                 onSaveDraft={saveTaskAsDraft}
                 removeTask={removeTask}
                 abortTask={abortTask}
+                resumeTask={resumeTask}
                 clearDone={clearDone}
                 onReuseTask={reuseTask}
                 onReuseGenerateTask={reuseGenerateTask}
@@ -1350,7 +1456,7 @@ export default function App() {
                 onOpenViewer={openViewer}
                 concurrency={concurrency}
                 setConcurrency={setConcurrency}
-                maxConcurrency={MAX_CONCURRENCY}
+                maxConcurrency={maxConcurrency}
                 phone
               />
             </div>
@@ -1414,7 +1520,7 @@ export default function App() {
                   onOpenPage={setMorePage}
                   onOpenUsage={() => setDashboardOpen(true)}
                   onOpenSettings={() => {
-                    setSettingsSection("library");
+                    setSettingsSection(isCloudWeb ? "storage" : "library");
                     setShowSettings(true);
                   }}
                 />
@@ -1438,6 +1544,7 @@ export default function App() {
           onSaved={() => void reloadProviders()}
           undoSeconds={undoSeconds}
           setUndoSeconds={setUndoSeconds}
+          queue={{ running: runningCount, queued: queuedCount }}
         />
       )}
 

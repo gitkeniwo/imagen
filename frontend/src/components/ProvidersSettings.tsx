@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  type CloudLimits,
   isProviderId,
+  limitsApi,
   ProviderCheck,
   ProviderId,
   ProviderInfo,
@@ -10,7 +12,8 @@ import { useI18n } from "../i18n";
 import { useProviders } from "../useProviders";
 import { useRemote } from "../remote";
 import { useConfirm } from "./ConfirmDialog";
-import { Button } from "./ui/Button";
+import { useToast } from "./Toast";
+import { Button, IconButton } from "./ui/Button";
 import Icon from "./ui/Icon";
 
 function statusOf(provider: ProviderInfo): "ready" | "setup" | "off" {
@@ -32,6 +35,12 @@ const errorKey = (message: string) =>
     ? `provider_error_${message}`
     : null;
 
+function formatResetTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export default function ProvidersSettings({
   initialProvider,
   onSaved,
@@ -40,13 +49,21 @@ export default function ProvidersSettings({
   onSaved: () => void;
 }) {
   const { t } = useI18n();
-  const { providers, enabled, loading, reload } = useProviders();
-  const { role } = useRemote();
+  const toast = useToast();
+  const { providers, enabled, anyReady, loading, reload } = useProviders();
+  const { role, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
+  const canEditLimits = session?.capabilities?.includes("edit_limits") ?? false;
   const locked = role === "member";
   const askConfirm = useConfirm();
   const [selected, setSelected] = useState<ProviderId>(
     initialProvider && isProviderId(initialProvider) ? initialProvider : "vertex",
   );
+  const [limits, setLimits] = useState<CloudLimits | null>(null);
+  const [limitsLoading, setLimitsLoading] = useState(isCloud);
+  const [limitsError, setLimitsError] = useState<string | null>(null);
+  const [limitInput, setLimitInput] = useState("100");
+  const [limitSaving, setLimitSaving] = useState(false);
   const [project, setProject] = useState("");
   const [location, setLocation] = useState("global");
   const [keyInput, setKeyInput] = useState("");
@@ -58,6 +75,44 @@ export default function ProvidersSettings({
 
   const info = providers.find((provider) => provider.id === selected);
   const detail = info?.detail;
+
+  const loadLimits = useCallback(async () => {
+    if (!isCloud) return;
+    setLimitsError(null);
+    try {
+      const next = await limitsApi.get();
+      setLimits(next);
+      setLimitInput(String(next.daily_limit));
+    } catch (cause) {
+      setLimitsError((cause as Error).message);
+    } finally {
+      setLimitsLoading(false);
+    }
+  }, [isCloud]);
+
+  useEffect(() => {
+    if (isCloud) void loadLimits();
+  }, [isCloud, loadLimits]);
+
+  const saveDailyLimit = async (rawVal: number) => {
+    if (!isCloud || !canEditLimits || limitSaving) return;
+    const clamped = Math.min(1000, Math.max(1, Math.round(rawVal)));
+    setLimitInput(String(clamped));
+    if (limits && clamped === limits.daily_limit) return;
+    setLimitSaving(true);
+    setLimitsError(null);
+    try {
+      const next = await limitsApi.setDailyLimit(clamped);
+      setLimits(next);
+      setLimitInput(String(next.daily_limit));
+      toast(t("cloud_limits_saved"), "success");
+    } catch (cause) {
+      setLimitsError((cause as Error).message);
+      if (limits) setLimitInput(String(limits.daily_limit));
+    } finally {
+      setLimitSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (initialProvider && isProviderId(initialProvider)) {
@@ -194,7 +249,113 @@ export default function ProvidersSettings({
     check?.expected?.filter((model) => !model.found).map((model) => model.wireId) ?? [];
 
   return (
-    <div className="settings-body providers-settings">
+    <div className={`settings-body providers-settings${isCloud ? " cloud" : ""}`}>
+      {isCloud && (
+        <div className="cloud-limits-block">
+          <div className="settings-group">
+            <h4>{t("cloud_limits_title")}</h4>
+            {limitsLoading && !limits ? (
+              <div className="settings-status" role="status">
+                <span className="spinner" />
+                {t("loading")}
+              </div>
+            ) : limits ? (
+              <div className="rm-rows">
+                <div className="rm-row cloud-row">
+                  <Icon name="gauge" size="sm" />
+                  <div className="rm-row-text">
+                    <b>{t("cloud_limits_daily_t")}</b>
+                    <span>
+                      {t("cloud_limits_daily_b", {
+                        used: limits.used_today,
+                        limit: limits.daily_limit,
+                        reset: formatResetTime(limits.resets_at),
+                      })}
+                    </span>
+                  </div>
+                  {canEditLimits ? (
+                    <div className="settings-stepper">
+                      <IconButton
+                        icon="remove"
+                        label={t("cloud_limits_fewer")}
+                        disabled={limitSaving || limits.daily_limit <= 1}
+                        onClick={() => void saveDailyLimit(limits.daily_limit - 1)}
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        aria-label={t("cloud_limits_daily_t")}
+                        value={limitInput}
+                        disabled={limitSaving}
+                        onChange={(e) => setLimitInput(e.target.value)}
+                        onBlur={() => {
+                          const v = Number(limitInput);
+                          if (Number.isFinite(v)) void saveDailyLimit(v);
+                          else setLimitInput(String(limits.daily_limit));
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            const v = Number(limitInput);
+                            if (Number.isFinite(v)) void saveDailyLimit(v);
+                          }
+                        }}
+                      />
+                      <IconButton
+                        icon="add"
+                        label={t("cloud_limits_more")}
+                        disabled={limitSaving || limits.daily_limit >= 1000}
+                        onClick={() => void saveDailyLimit(limits.daily_limit + 1)}
+                      />
+                    </div>
+                  ) : (
+                    <span className="cloud-row-value">{limits.daily_limit}</span>
+                  )}
+                </div>
+
+                <div className="rm-row cloud-row">
+                  <Icon name="series" size="sm" />
+                  <div className="rm-row-text">
+                    <b>{t("cloud_limits_conc_t")}</b>
+                    <span>
+                      {t("cloud_limits_conc_b", {
+                        running: limits.running,
+                        waiting: limits.waiting,
+                      })}
+                    </span>
+                  </div>
+                  <span className="cloud-row-value">{limits.concurrency}</span>
+                </div>
+              </div>
+            ) : null}
+
+            {limitsError && (
+              <div className="notice error small">{limitsError}</div>
+            )}
+
+            <div className="rm-callout info">
+              <Icon name="info" size="sm" />
+              <span>{t("cloud_limits_queue_note")}</span>
+            </div>
+
+            {!canEditLimits && (
+              <div className="rm-callout lock">
+                <Icon name="lock" size="sm" />
+                <span>{t("cloud_limits_token_readonly")}</span>
+              </div>
+            )}
+
+            {anyReady === false && (
+              <div className="rm-callout lock">
+                <Icon name="info" size="sm" />
+                <span>{t("cloud_no_credentials_settings")}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {locked && (
         <div className="rm-callout lock">
           <Icon name="lock" size="sm" />
@@ -292,7 +453,9 @@ export default function ProvidersSettings({
                     />
                   </div>
                 </div>
-                {statusOf(info) === "ready" ? (
+                {isCloud ? (
+                  <div className="settings-callout">{t("cloud_vertex_env_note")}</div>
+                ) : statusOf(info) === "ready" ? (
                   <details className="settings-disclosure">
                     <summary>{t("settings_adc_setup")}</summary>
                     <div className="settings-callout">{t("settings_adc_hint")}</div>
@@ -319,7 +482,7 @@ export default function ProvidersSettings({
                   ) : keyStorage === "env_only" ? (
                     <div className="provider-key-env provider-key-locked">
                       <Icon name="lock" size="sm" />
-                      {t("gemini_key_env_only_note")}
+                      {isCloud ? t("cloud_gemini_key_env_note") : t("gemini_key_env_only_note")}
                     </div>
                   ) : source === "saved" && !replacingKey ? (
                     <div className="provider-key-saved">

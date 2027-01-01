@@ -164,8 +164,13 @@
         <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
       </button>
       <button id="create" class="option" type="button">
-        <span class="option-icon"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 10v6 M9 13h6 M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/></svg></span>
+        <span class="option-icon accent"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 10v6 M9 13h6 M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/></svg></span>
         <span class="option-text"><b id="create-label"></b><span id="create-desc"></span></span>
+        <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+      <button id="connect" class="option" type="button">
+        <span class="option-icon accent"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+        <span class="option-text"><b id="connect-label"></b><span id="connect-desc"></span></span>
         <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
       </button>
       <button id="path-toggle" class="link" type="button" aria-expanded="false" aria-controls="path-form"></button>
@@ -193,7 +198,12 @@
       var zh = (navigator.language || "zh").toLowerCase().indexOf("zh") === 0;
       var text = zh ? {
         welcome: "欢迎使用 Imagen",
-        welcomeSub: "先选一个图库目录，图片和历史都存在里面。",
+        welcomeSub: "打开这台 Mac 上的图库，或连接你自己的服务器。",
+        connect: "连接云端图库…",
+        connectDesc: "Imagen 服务器的地址和 token",
+        connecting: "正在打开连接页",
+        switchingCloudSub: "应用会重新载入；失败会回到原来的图库。",
+        cloudAlertTitle: "无法打开云端图库",
         change: "更改图库位置",
         changeSub: "选定新图库后才会停止当前图库；校验通过才写入配置并启动。",
         current: "当前图库",
@@ -225,7 +235,12 @@
         auto: "正在执行自动化图库测试…"
       } : {
         welcome: "Welcome to Imagen",
-        welcomeSub: "Pick a library folder first — images and history live inside it.",
+        welcomeSub: "Open a library on this Mac, or connect to your own server.",
+        connect: "Connect to Cloud Library…",
+        connectDesc: "The address and token of an Imagen server",
+        connecting: "Opening the connect page",
+        switchingCloudSub: "The app reloads; on failure you return to the previous library.",
+        cloudAlertTitle: "Couldn't open the cloud library",
         change: "Change Library Location",
         changeSub: "The current library stops only after you pick a new one; it starts once validation passes.",
         current: "Current library",
@@ -319,57 +334,89 @@
       }
 
       var folderSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/></svg>';
+      var cloudSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
       var recentCount = 0;
+      function recentRow(entry) {
+        var row = document.createElement("button");
+        row.type = "button";
+        row.className = "recent-row";
+        row.title = entry.title;
+        if (entry.missing) row.dataset.missing = "1";
+        row.disabled = entry.missing || busy;
+        row.innerHTML = entry.icon;
+        var t = document.createElement("span");
+        t.className = "recent-text";
+        var n = document.createElement("span");
+        n.className = "name";
+        n.textContent = entry.name;
+        var p = document.createElement("span");
+        p.className = "mono";
+        p.textContent = entry.detail;
+        t.appendChild(n);
+        t.appendChild(p);
+        var w = document.createElement("span");
+        w.className = "when";
+        w.textContent = entry.missing ? text.missing : when(entry.openedAt);
+        row.appendChild(t);
+        row.appendChild(w);
+        row.addEventListener("click", function () {
+          if (busy) return;
+          setBusy(true);
+          notice("", "info");
+          status(text.starting, true);
+          invoke(entry.command, entry.args).catch(function (err) {
+            notice(String(err), "error");
+          });
+        });
+        return row;
+      }
+      // Local folders and cloud libraries in one list, newest first.
       function loadRecent(skipPath) {
         var internals = window.__TAURI_INTERNALS__;
         if (!internals || typeof internals.invoke !== "function") return;
-        internals.invoke("list_recent_libraries", {}).then(function (items) {
-          var list = $("recent-list");
-          list.textContent = "";
-          recentCount = 0;
-          (items || []).forEach(function (item, index) {
+        function list(command) {
+          return internals.invoke(command, {}).catch(function () { return []; });
+        }
+        Promise.all([list("list_recent_libraries"), list("list_cloud_libraries")]).then(function (results) {
+          var entries = [];
+          (results[0] || []).forEach(function (item, index) {
             if (skipPath && item.path === skipPath) return;
-            var row = document.createElement("button");
-            row.type = "button";
-            row.className = "recent-row";
-            row.title = item.path;
-            if (!item.exists) row.dataset.missing = "1";
-            row.disabled = !item.exists || busy;
-            row.innerHTML = folderSvg;
-            var t = document.createElement("span");
-            t.className = "recent-text";
-            var n = document.createElement("span");
-            n.className = "name";
-            n.textContent = item.name || item.path;
-            var p = document.createElement("span");
-            p.className = "mono";
-            p.textContent = item.path;
-            t.appendChild(n);
-            t.appendChild(p);
-            var w = document.createElement("span");
-            w.className = "when";
-            w.textContent = item.exists ? when(item.opened_at) : text.missing;
-            row.appendChild(t);
-            row.appendChild(w);
-            row.addEventListener("click", function () {
-              if (busy) return;
-              setBusy(true);
-              notice("", "info");
-              status(text.starting, true);
-              invoke("open_recent_library", { index: index }).catch(function (err) {
-                notice(String(err), "error");
-              });
+            entries.push({
+              icon: folderSvg,
+              name: item.name || item.path,
+              detail: item.display || item.path,
+              title: item.path,
+              missing: !item.exists,
+              openedAt: item.opened_at,
+              command: "open_recent_library",
+              args: { index: index }
             });
-            list.appendChild(row);
-            recentCount++;
           });
+          (results[1] || []).forEach(function (item) {
+            entries.push({
+              icon: cloudSvg,
+              name: item.name,
+              detail: item.host,
+              title: item.host,
+              missing: false,
+              openedAt: item.opened_at,
+              command: "open_cloud_library",
+              args: { id: item.id }
+            });
+          });
+          entries.sort(function (a, b) { return (b.openedAt || 0) - (a.openedAt || 0); });
+          var box = $("recent-list");
+          box.textContent = "";
+          entries.forEach(function (entry) { box.appendChild(recentRow(entry)); });
+          recentCount = entries.length;
           show("recent", recentCount > 0 && !$("actions").hidden);
-        }).catch(function () {});
+        });
       }
 
       var errorMode = q.get("error") === "1";
       var changeMode = q.get("change") === "1";
       var switchMode = q.get("switching") === "1";
+      var cloudMode = q.get("cloud") === "1";
       var noticeText = q.get("notice");
       var path = q.get("path") || "";
       var reason = q.get("reason") || "";
@@ -379,6 +426,8 @@
       setText("open-desc", text.openDesc);
       setText("create-label", text.create);
       setText("create-desc", text.createDesc);
+      setText("connect-label", text.connect);
+      setText("connect-desc", text.connectDesc);
       setText("recent-title", text.recent);
       setText("path-toggle", text.pathToggle);
       setText("path-open", text.pathOpen);
@@ -392,8 +441,8 @@
 
       var title;
       if (switchMode) {
-        title = text.switching;
-        setText("intro", text.switchingSub);
+        title = cloudMode && !path ? text.connecting : text.switching;
+        setText("intro", cloudMode ? text.switchingCloudSub : text.switchingSub);
         setText("current-label", "→");
         setText("current-path", path);
         show("current", !!path);
@@ -403,20 +452,20 @@
       } else if (errorMode) {
         title = text.error;
         setText("intro", text.errorSub);
-        setText("alert-title", text.alertTitle);
+        setText("alert-title", cloudMode ? text.cloudAlertTitle : text.alertTitle);
         setText("path", path);
         show("path", !!path);
         setText("error-detail", reason);
         show("error-detail", !!reason);
         show("alert", true);
-        loadRecent(path);
+        loadRecent(cloudMode ? "" : path);
       } else if (changeMode) {
         title = text.change;
         setText("intro", text.changeSub);
         setText("current-path", path);
         show("current", !!path);
         show("cancel", true);
-        loadRecent(path);
+        loadRecent(cloudMode ? "" : path);
       } else {
         title = text.welcome;
         setText("intro", text.welcomeSub);
@@ -428,6 +477,14 @@
 
       $("open").addEventListener("click", function () { choose("existing"); });
       $("create").addEventListener("click", function () { choose("create"); });
+      $("connect").addEventListener("click", function () {
+        if (busy) return;
+        setBusy(true);
+        notice("", "info");
+        status(text.starting, true);
+        // The connect form lives in the app page; no token passes through here.
+        invoke("connect_cloud").catch(function (err) { notice(String(err), "error"); });
+      });
       $("path-toggle").addEventListener("click", function () {
         var form = $("path-form");
         form.hidden = !form.hidden;

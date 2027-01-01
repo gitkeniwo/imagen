@@ -1,6 +1,7 @@
 import { type CSSProperties, memo, useEffect, useState } from "react";
 import { api, ImageRow, MARKER_COLORS, MarkerColor, QueueTask } from "../api";
 import { useI18n } from "../i18n";
+import { useRemote } from "../remote";
 import { copyText } from "../clipboard";
 import { Button } from "./ui/Button";
 import Segmented from "./ui/Segmented";
@@ -93,6 +94,7 @@ export default function QueueList({
   queue,
   onRemove,
   onAbort,
+  onResume,
   onClearDone,
   onUseAsRef,
   trayIds = [],
@@ -110,6 +112,7 @@ export default function QueueList({
   queue: QueueTask[];
   onRemove: (id: string) => void;
   onAbort: (id: string) => void;
+  onResume?: (id: string) => void;
   onClearDone: () => void;
   onUseAsRef: (img: ImageRow) => void;
   trayIds?: number[];
@@ -125,6 +128,8 @@ export default function QueueList({
   phone?: boolean;
 }) {
   const { t } = useI18n();
+  const { session } = useRemote();
+  const isCloud = session?.kind === "cloud";
   const [columns, setColumns] = useState(initialQueueColumns);
   const [defaultMarkerColor, setDefaultMarkerColor] = useState(initialMarkerColor);
 
@@ -172,6 +177,10 @@ export default function QueueList({
         )}
       </div>
 
+      {isCloud && (
+        <p className="muted small queue-cloud-note">{t("cloud_queue_honest_note")}</p>
+      )}
+
       <div
         className={`queue-grid${columns === 0 ? " auto" : ""}`}
         style={columns ? ({ "--queue-columns": columns } as CSSProperties) : undefined}
@@ -180,8 +189,10 @@ export default function QueueList({
           <QueueItem
             key={task.id}
             task={task}
+            isCloud={isCloud}
             onRemove={onRemove}
             onAbort={onAbort}
+            onResume={onResume}
             onUseAsRef={onUseAsRef}
             trayIds={trayIds}
             onRemoveFromTray={onRemoveFromTray}
@@ -199,12 +210,43 @@ export default function QueueList({
   );
 }
 
+function formatDailyLimitReason(
+  t: ReturnType<typeof useI18n>["t"],
+  limitInfo: QueueTask["limitInfo"],
+): string {
+  const used = limitInfo?.used;
+  const limit = limitInfo?.limit;
+  const resetsAt = limitInfo?.resetsAt;
+  let resetPart = "";
+  if (resetsAt) {
+    const dt = new Date(resetsAt);
+    if (!Number.isNaN(dt.getTime())) {
+      const diffMs = Math.max(0, dt.getTime() - Date.now());
+      const mins = Math.ceil(diffMs / 60_000);
+      const clock = dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      if (mins >= 60) {
+        resetPart = t("cloud_queue_resets_h", { h: Math.ceil(mins / 60), time: clock });
+      } else {
+        resetPart = t("cloud_queue_resets_m", { m: Math.max(1, mins), time: clock });
+      }
+    }
+  }
+  if (typeof used === "number" && typeof limit === "number") {
+    return resetPart
+      ? `${t("cloud_queue_used_of", { used, limit })} ${resetPart}`
+      : t("cloud_queue_used_of", { used, limit });
+  }
+  return resetPart || t("cloud_queue_daily_limit_fallback");
+}
+
 // Memoized: only the card whose task object changed re-renders. The undo-send
 // countdown ticks locally here so it never re-renders App or the other cards.
 const QueueItem = memo(function QueueItem({
   task,
+  isCloud,
   onRemove,
   onAbort,
+  onResume,
   onUseAsRef,
   trayIds,
   onRemoveFromTray,
@@ -217,8 +259,10 @@ const QueueItem = memo(function QueueItem({
   phone,
 }: {
   task: QueueTask;
+  isCloud: boolean;
   onRemove: (id: string) => void;
   onAbort: (id: string) => void;
+  onResume?: (id: string) => void;
   onUseAsRef: (img: ImageRow) => void;
   trayIds: number[];
   onRemoveFromTray?: (img: ImageRow) => void;
@@ -235,7 +279,10 @@ const QueueItem = memo(function QueueItem({
   const { open: openContextMenu } = useContextMenu();
   const series = useSeriesActions(useSeriesNav().onChanged);
   const [now, setNow] = useState(() => Date.now());
-  const counting = task.status === "pending" && task.dispatchAt > now;
+  const pausedDailyLimit =
+    task.status === "pending" && task.pausedReason === "daily_limit";
+  const counting =
+    task.status === "pending" && !pausedDailyLimit && task.dispatchAt > now;
   useEffect(() => {
     if (!counting) return;
     const id = setInterval(() => setNow(Date.now()), 250);
@@ -243,26 +290,42 @@ const QueueItem = memo(function QueueItem({
   }, [counting]);
   // Seconds left in the undo-send window (0 once it has been/should be sent).
   const undoLeft =
-    task.status === "pending"
+    task.status === "pending" && !pausedDailyLimit
       ? Math.max(0, Math.ceil((task.dispatchAt - now) / 1000))
       : 0;
-  const active = task.status === "pending" || task.status === "running" || task.status === "cancelling";
+  const active =
+    (task.status === "pending" && !pausedDailyLimit) ||
+    task.status === "running" ||
+    task.status === "cancelling";
+  const waitingSlot =
+    task.status === "running" && task.phase?.phase === "waiting";
 
-  // Fine-grained live status line (delaying / queued / sent / retrying).
+  // Fine-grained live status line (delaying / queued / waiting / sent / retrying).
   let substatus: string | null = null;
-  if (task.status === "pending") {
+  if (pausedDailyLimit) {
+    substatus = formatDailyLimitReason(t, task.limitInfo);
+  } else if (task.status === "pending") {
     // While the undo countdown runs, its button already says everything.
     substatus = undoLeft > 0 ? null : t("phase_queued");
   } else if (task.status === "running") {
-    if (task.phase?.phase === "retrying") {
+    if (waitingSlot) {
+      substatus = t("phase_waiting_sub");
+    } else if (task.phase?.phase === "retrying") {
       substatus = t("phase_retrying", {
         code: task.phase.code ?? "?",
         n: task.phase.delay ?? 0,
       });
     } else if (task.phase?.phase === "sent") {
-      // First attempt: the title already says it; later ones are auto-retries.
+      // First attempt: the title already says it (or cloud note); later ones are auto-retries.
       const attempt = task.phase.attempt ?? 1;
-      substatus = attempt > 1 ? t("phase_retry", { n: attempt - 1 }) : null;
+      substatus =
+        attempt > 1
+          ? t("phase_retry", { n: attempt - 1 })
+          : isCloud
+            ? t("cloud_queue_running_sub")
+            : null;
+    } else if (isCloud) {
+      substatus = t("cloud_queue_running_sub");
     }
     // Otherwise the "Generating" title already says it.
   } else if (task.status === "cancelling") {
@@ -287,10 +350,17 @@ const QueueItem = memo(function QueueItem({
   const meta = [task.model.replace("-image", "").replace("-preview", ""), task.aspectRatio, task.resolution]
     .filter(Boolean)
     .join(" · ");
-  const runtime = active
-    ? null
-    : generationRuntime(task.durationMs, task.attempts, t);
-  const statusLabel = task.interrupted ? t("remote_interrupted") : t(`status_${task.status}`);
+  const runtime =
+    active || pausedDailyLimit
+      ? null
+      : generationRuntime(task.durationMs, task.attempts, t);
+  const statusLabel = task.interrupted
+    ? t("remote_interrupted")
+    : pausedDailyLimit
+      ? t("cloud_queue_daily_limit_t")
+      : waitingSlot
+        ? t("phase_waiting")
+        : t(`status_${task.status}`);
 
   // Same fixed-slot layout as History cards so a queue row lines up; the
   // time-critical undo / cancel control sits in the media slot.
@@ -416,6 +486,28 @@ const QueueItem = memo(function QueueItem({
               openQueueImageMenu,
             )}
           />
+        ) : pausedDailyLimit ? (
+          <div className="hcard-status q-paused">
+            <Icon name="warning" />
+            <span className="hcard-status-label">{statusLabel}</span>
+            {substatus && <span className="hcard-status-reason">{substatus}</span>}
+            <div className="q-paused-actions">
+              <button
+                type="button"
+                className="q-resume"
+                onClick={() => onResume?.(task.id)}
+              >
+                {t("cloud_queue_resume")}
+              </button>
+              <button
+                type="button"
+                className="q-dismiss"
+                onClick={() => onRemove(task.id)}
+              >
+                {t("remove_task")}
+              </button>
+            </div>
+          </div>
         ) : active ? (
           <>
             <div className={`q-shimmer${task.status !== "pending" ? " active" : ""}`} />

@@ -18,6 +18,7 @@ import BatchRecordModal from "../components/BatchRecordModal";
 import { useToast } from "../components/Toast";
 import { useConfirm } from "../components/ConfirmDialog";
 import { useRemote } from "../remote";
+import CloudIndicator from "../components/CloudIndicator";
 import { RemoteChip } from "../components/RemoteIndicator";
 import Icon from "../components/ui/Icon";
 import Sheet from "../components/ui/Sheet";
@@ -123,7 +124,8 @@ export default function Library({
   const toast = useToast();
   const askConfirm = useConfirm();
   const { open: openContextMenu } = useContextMenu();
-  const { remote } = useRemote();
+  const { remote, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
   const [tags, setTags] = useState<Tag[]>([]);
   const [source, setSource] = useState<string>("");
   // Phone: the search field stays folded until asked for (or while a query is active).
@@ -1239,7 +1241,7 @@ export default function Library({
             <h1>
               {t("tab_library")} <span>{total}</span>
             </h1>
-            {remote && <RemoteChip />}
+            {isCloud ? <CloudIndicator /> : remote ? <RemoteChip /> : null}
             <IconButton
               icon="selectMode"
               label={t("select_mode")}

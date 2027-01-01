@@ -110,16 +110,6 @@ def start_parent_watch(server) -> None:
 def main() -> int:
     multiprocessing.freeze_support()
 
-    # Must happen before importing app.db: db.py creates directories at import
-    # time from IMAGEN_DATA_DIR, and a packaged binary without it would write
-    # into the bundle.
-    data_dir = (os.environ.get("IMAGEN_DATA_DIR") or "").strip()
-    if not data_dir:
-        return _fail(
-            "IMAGEN_DATA_DIR is not set. The desktop backend refuses to start "
-            "without an explicit data directory."
-        )
-
     try:
         port = _parse_port(os.environ.get("IMAGEN_PORT") or str(DEFAULT_PORT))
     except ValueError as exc:
@@ -129,6 +119,32 @@ def main() -> int:
     # frozen bundle and `python -m app.desktop` this is already importable.
     if __package__ in (None, ""):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+    if (os.environ.get("IMAGEN_LIBRARY_MODE") or "").strip() == "cloud":
+        cloud_id = (os.environ.get("IMAGEN_CLOUD_ID") or "").strip()
+        print(
+            f"imagen-backend: library mode=cloud cloud_id={cloud_id or '(unconnected)'}",
+            file=sys.stderr,
+            flush=True,
+        )
+        from app.gateway.main import app
+
+        server = build_server(app, port)
+        start_parent_watch(server)
+
+        print(f"imagen-backend: listening on 127.0.0.1:{port}", file=sys.stderr, flush=True)
+        server.run()
+        return 0
+
+    # Must happen before importing app.db: db.py creates directories at import
+    # time from IMAGEN_DATA_DIR, and a packaged binary without it would write
+    # into the bundle.
+    data_dir = (os.environ.get("IMAGEN_DATA_DIR") or "").strip()
+    if not data_dir:
+        return _fail(
+            "IMAGEN_DATA_DIR is not set. The desktop backend refuses to start "
+            "without an explicit data directory."
+        )
 
     # Validate the library and take the single-instance lock BEFORE importing
     # app.main/app.db or running init_storage.  An invalid path therefore

@@ -52,6 +52,8 @@ pub struct TrayState {
     /// Shell view: starting | healthy | stopped.
     pub backend: String,
     pub has_library: bool,
+    /// `{name, url, host}` while a cloud library is open, else null.
+    pub cloud: Option<Value>,
     /// Unix seconds when the backend was first seen stopped in this run.
     pub stopped_at: Option<u64>,
     /// GET /api/remote/status, or null while the backend is unreachable.
@@ -70,6 +72,7 @@ impl TrayState {
         Self {
             backend: backend::shell_status(app).to_string(),
             has_library: backend::has_library(app),
+            cloud: cloud_info(app),
             stopped_at: None,
             status: None,
             activity: None,
@@ -124,8 +127,9 @@ struct TrayInner {
     last_remote_state: Option<String>,
     last_icon: Option<IconState>,
     pulse_frame: bool,
-    /// (language, remote-access checked) the current tray menu was built for.
-    menu_signature: Option<(String, bool)>,
+    /// (language, remote-access checked, cloud library) the current tray menu
+    /// was built for.
+    menu_signature: Option<(String, bool, bool)>,
 }
 
 pub struct TrayHandle {
@@ -144,11 +148,11 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             last_remote_state: None,
             last_icon: None,
             pulse_frame: false,
-            menu_signature: Some((menu_lang(None).to_string(), false)),
+            menu_signature: Some((menu_lang(None).to_string(), false, false)),
         }),
     });
 
-    let menu = build_menu(app, menu_lang(None), false)?;
+    let menu = build_menu(app, menu_lang(None), false, false)?;
     let icon = Image::from_bytes(ICON_OFF)?;
     let tooltip = if backend::test_mode(app) {
         "Imagen (test)"
@@ -210,9 +214,36 @@ pub fn state(app: &AppHandle) -> TrayState {
     }
 }
 
-/// Backend generations plus the local queue. Used by the quit guard.
+fn cloud_info(app: &AppHandle) -> Option<Value> {
+    if !crate::library::is_cloud_library(app) {
+        return None;
+    }
+    let entry = crate::library::current_cloud(app)?;
+    Some(json!({
+        "name": entry.name,
+        "host": crate::library::url_host(&entry.url),
+        "url": entry.url,
+    }))
+}
+
+/// What quitting would lose, for the quit guard. Locally that is every running
+/// or queued generation; a cloud server finishes what was submitted to it, so
+/// only tasks still queued on this Mac count.
 pub fn running_total(app: &AppHandle) -> u64 {
-    state(app).generating
+    let state = state(app);
+    quit_blockers(
+        crate::library::is_cloud_library(app),
+        state.generating,
+        activity_number(&state.activity, "queued_local"),
+    )
+}
+
+fn quit_blockers(cloud: bool, generating: u64, queued_local: u64) -> u64 {
+    if cloud {
+        queued_local
+    } else {
+        generating
+    }
 }
 
 pub fn refresh_now(_app: &AppHandle) {
@@ -288,7 +319,12 @@ fn is_english(lang: &str) -> bool {
     lang == "en"
 }
 
-fn build_menu(app: &AppHandle, lang: &str, checked: bool) -> tauri::Result<Menu<Wry>> {
+fn build_menu(
+    app: &AppHandle,
+    lang: &str,
+    checked: bool,
+    cloud: bool,
+) -> tauri::Result<Menu<Wry>> {
     let en = is_english(lang);
     let open = MenuItem::with_id(
         app,
@@ -301,8 +337,9 @@ fn build_menu(app: &AppHandle, lang: &str, checked: bool) -> tauri::Result<Menu<
         app,
         TRAY_REMOTE_ID,
         if en { "Remote access" } else { "远程访问" },
-        true,
-        checked,
+        // Paused while a cloud library is open.
+        !cloud,
+        checked && !cloud,
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(
@@ -338,11 +375,11 @@ fn apply_icon(app: &AppHandle, icon: IconState, pulse_frame: bool) {
     let _ = tray.set_icon_as_template(true);
 }
 
-fn apply_menu(app: &AppHandle, lang: &str, checked: bool) {
+fn apply_menu(app: &AppHandle, lang: &str, checked: bool, cloud: bool) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    match build_menu(app, lang, checked) {
+    match build_menu(app, lang, checked, cloud) {
         Ok(menu) => {
             if let Err(err) = tray.set_menu(Some(menu)) {
                 backend::log_line(app, &format!("tray set_menu failed: {err}"));
@@ -448,6 +485,8 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
     let backend_state = backend::shell_status(app).to_string();
     let has_library = backend::has_library(app);
     let test_mode = backend::test_mode(app);
+    // Reads cloud.json, so outside the state lock.
+    let cloud = cloud_info(app);
 
     let Some(handle) = app.try_state::<TrayHandle>() else {
         return;
@@ -456,7 +495,8 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
 
     let mut shell_changed = inner.state.backend != backend_state
         || inner.state.has_library != has_library
-        || inner.state.test_mode != test_mode;
+        || inner.state.test_mode != test_mode
+        || inner.state.cloud != cloud;
     let has_snapshot = snapshot.is_some();
 
     if let Some((status, activity)) = snapshot {
@@ -504,6 +544,7 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
     }
     inner.state.backend = backend_state.clone();
     inner.state.has_library = has_library;
+    inner.state.cloud = cloud;
     inner.state.test_mode = test_mode;
     inner.state.stopped_at = stopped_at;
 
@@ -526,7 +567,8 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
             _ if inner.state.generating > 0 => Some(IconState::Generating),
             Some("active") => Some(IconState::Active),
             Some("idle") => Some(IconState::Idle),
-            Some("off") => Some(IconState::Off),
+            // Cloud library: remote access is paused, shown like "off".
+            Some("off") | Some("paused") => Some(IconState::Off),
             _ => None,
         }
     };
@@ -550,10 +592,11 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut change_menu = None;
-    let signature = (current_lang.to_string(), checked);
+    let is_cloud = inner.state.cloud.is_some();
+    let signature = (current_lang.to_string(), checked, is_cloud);
     if inner.menu_signature.as_ref() != Some(&signature) {
         inner.menu_signature = Some(signature);
-        change_menu = Some((current_lang, checked));
+        change_menu = Some((current_lang, checked, is_cloud));
     }
     let push = has_snapshot || shell_changed;
     drop(inner);
@@ -562,8 +605,8 @@ fn commit(app: &AppHandle, snapshot: Option<(Option<Value>, Option<Value>)>) {
         backend::log_line(app, &format!("tray icon -> {}", icon.name()));
         apply_icon(app, icon, false);
     }
-    if let Some((lang, checked)) = change_menu {
-        apply_menu(app, lang, checked);
+    if let Some((lang, checked, cloud)) = change_menu {
+        apply_menu(app, lang, checked, cloud);
     }
     if push {
         push_to_popover(app);
@@ -639,6 +682,7 @@ fn spawn_poll(app: AppHandle) {
                     let (status, activity) = snapshot_status(&body);
                     commit(&app, Some((status, activity)));
                 }
+                crate::library::refresh_menu_if_cloud_changed(&app);
                 next_fallback = Instant::now() + FALLBACK;
             }
 
@@ -677,4 +721,16 @@ fn spawn_poll(app: AppHandle) {
             thread::sleep(TICK);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_generations_do_not_block_quit() {
+        assert_eq!(quit_blockers(false, 3, 1), 3);
+        assert_eq!(quit_blockers(true, 3, 1), 1);
+        assert_eq!(quit_blockers(true, 2, 0), 0);
+    }
 }
