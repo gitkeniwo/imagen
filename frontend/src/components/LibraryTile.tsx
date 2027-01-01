@@ -150,6 +150,7 @@ function LibraryTile({
           {picked ? (
             <IconButton
               variant="overlay"
+              className="lib-quick"
               icon="remove"
               label={t("remove_ref")}
               onClick={() => actions.unpick(img)}
@@ -157,6 +158,7 @@ function LibraryTile({
           ) : (
             <IconButton
               variant="overlay"
+              className="lib-quick"
               icon="addToRefs"
               label={t("add_ref")}
               onClick={() => actions.addRef(img)}

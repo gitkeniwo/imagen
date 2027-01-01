@@ -2538,6 +2538,19 @@ body.manager-open { overflow: hidden; }
 @media (hover: none) {
   .lib-actions { opacity: 1; }
 }
+/* Small tiles: three buttons no longer fit (they need 108px). A mouse keeps
+   the one "add to input" button; touch gets a clean tile, since any button
+   there is always shown and steals the tap that opens the image. Everything
+   stays in the context menu and the viewer. */
+.lib-tile { container-type: inline-size; }
+@container (max-width: 111px) {
+  .lib-actions > .icon-button:not(.lib-quick) { display: none; }
+}
+@media (hover: none) {
+  @container (max-width: 129px) {
+    .lib-actions { display: none; }
+  }
+}
 .lib-tags .card-tag { background: rgba(2, 6, 23, 0.66); color: #fff; border-color: transparent; }
 /* Library picker: picked images keep a numbered check (click it to remove). */
 .lib-tile.picked { outline: 3px solid var(--select-ring); outline-offset: -3px; }
@@ -5206,7 +5219,6 @@ button.rm-connpill.lost { background: var(--badge-blocked-bg); border-color: var
   font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .lib-series-pill i { width: 8px; height: 8px; flex: none; box-shadow: 0 0 0 1px #fff; }
-.lib-tile:has(.lib-series) { container-type: inline-size; }
 @container (min-width: 220px) {
   .lib-series-dots { display: none; }
   .lib-series-pill { display: inline-flex; }
