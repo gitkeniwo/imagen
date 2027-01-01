@@ -29,7 +29,7 @@ CLIENT_TTL_S = 20.0
 # fallback poll, so a lost wake-up costs at most one fallback interval.
 MAX_WAIT_S = 30.0
 
-_client = {"queued": 0, "running": 0, "lang": None, "at": 0.0}
+_client = {"queued": 0, "running": 0, "uploading": 0, "lang": None, "at": 0.0}
 
 
 def _activity() -> dict:
@@ -37,6 +37,7 @@ def _activity() -> dict:
     return {
         "generating": remote.generating_total(),
         "queued_local": _client["queued"] if fresh else 0,
+        "uploading": _client["uploading"] if fresh else 0,
         "lang": _client["lang"],
     }
 
@@ -57,6 +58,7 @@ def _snapshot() -> dict:
 class ClientState(BaseModel):
     queued: int = Field(default=0, ge=0)
     running: int = Field(default=0, ge=0)
+    uploading: int = Field(default=0, ge=0)
     lang: Literal["zh", "en"] | None = None
 
 
@@ -66,6 +68,7 @@ def put_client(body: ClientState):
     before = _activity()
     _client["queued"] = body.queued
     _client["running"] = body.running
+    _client["uploading"] = body.uploading
     if body.lang:
         _client["lang"] = body.lang
     _client["at"] = time.monotonic()

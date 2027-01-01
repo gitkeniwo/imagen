@@ -1,4 +1,3 @@
-import { reverseImportOrder } from "./importOrder";
 import { generatedDate, isDefaultGeneratedName } from "./displayName";
 import type {
   AuthenticationCredentialJSON,
@@ -534,6 +533,31 @@ async function handle<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+// fetch() can't report upload progress, so uploads use XHR and hand the
+// answer to `handle` like any other request.
+function postWithProgress<T>(
+  url: string,
+  body: FormData,
+  onProgress: (fraction: number) => void,
+  signal: AbortSignal,
+): Promise<T> {
+  return new Promise<Response>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () =>
+      resolve(new Response(xhr.responseText, { status: xhr.status, statusText: xhr.statusText }));
+    xhr.onerror = () => reject(new TypeError("network error"));
+    xhr.onabort = () => reject(new DOMException("aborted", "AbortError"));
+    xhr.onloadend = () => signal.removeEventListener("abort", abort);
+    signal.addEventListener("abort", abort);
+    xhr.send(body);
+  }).then((res) => handle<T>(res));
+}
+
 export interface VertexConfig {
   project: string | null;
   location: string;
@@ -742,27 +766,28 @@ export const api = {
       }),
     );
   },
-  async uploadImages(files: File[]): Promise<{ images: ImageRow[] }> {
+  // One file per request; `uploadQueue.ts` is the only caller.
+  async uploadImage(
+    file: File,
+    onProgress: (fraction: number) => void,
+    signal: AbortSignal,
+  ): Promise<{ images: ImageRow[] }> {
     const fd = new FormData();
-    files.forEach((f) => fd.append("files", f));
-    return handle(await fetch("/api/images", { method: "POST", body: fd }));
+    fd.append("files", file);
+    return postWithProgress("/api/images", fd, onProgress, signal);
   },
-  // Files dropped on an input/output zone: uploaded reversed so the Library
-  // shows Finder's order (see importOrder.ts); rows come back in drop order.
-  async uploadDropped(files: File[]): Promise<{ images: ImageRow[] }> {
-    const { images } = await this.uploadImages(reverseImportOrder(files));
-    return { images: reverseImportOrder(images) };
-  },
-  // Drag-to-import: new files become Imported (bare manual record, optional
-  // tag); files already in the library are skipped untouched.
-  async importImages(
-    files: File[],
+  // Drag-to-import: a new file becomes Imported (bare manual record, optional
+  // tag); a file already in the library is skipped untouched.
+  async importImage(
+    file: File,
     tagId: number | null,
+    onProgress: (fraction: number) => void,
+    signal: AbortSignal,
   ): Promise<{ imported: number; skipped: number; failed: number; ids: number[] }> {
     const fd = new FormData();
-    files.forEach((f) => fd.append("files", f));
+    fd.append("files", file);
     if (tagId !== null) fd.append("tagId", String(tagId));
-    return handle(await fetch("/api/images/import", { method: "POST", body: fd }));
+    return postWithProgress("/api/images/import", fd, onProgress, signal);
   },
   async imageRecords(ids: number[]): Promise<{ items: ImageRecordInfo[] }> {
     if (ids.length === 0) return { items: [] };
@@ -1482,6 +1507,8 @@ export type RemoteLoginResult =
 export interface DesktopClientState {
   queued: number;
   running: number;
+  // Files not yet uploaded: quitting would lose them.
+  uploading: number;
   lang: "zh" | "en";
 }
 

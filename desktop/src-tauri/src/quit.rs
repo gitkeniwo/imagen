@@ -1,4 +1,5 @@
 //! ⌘Q guard: quitting while generations run requires holding ⌘Q for ~0.9 s.
+//! Unfinished uploads ask first, in a dialog, however the quit was asked for.
 //!
 //! Mouse-driven quits (app menu item, tray menu item) never wait, exactly like
 //! Chrome's tab-close guard. The HUD window is `desktop/splash/quit-hud.html`.
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::tray;
 
@@ -32,6 +34,8 @@ const FADE_OUT: Duration = Duration::from_millis(220);
 
 /// True while the HUD is up (also suppresses key-repeat re-entry).
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while the unfinished-uploads dialog is open.
+static UPLOAD_DIALOG: AtomicBool = AtomicBool::new(false);
 /// Set by the local NSEvent monitor when Q or ⌘ is released. This is the
 /// permission-free detector: CGEventSourceKeyState reads 0 without Input
 /// Monitoring on recent macOS versions.
@@ -128,9 +132,87 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// (title, message, keep-uploading button, quit button)
+fn upload_dialog_text(
+    lang: &str,
+    uploads: u64,
+    running: u64,
+    cloud: bool,
+) -> (String, String, &'static str, &'static str) {
+    let en = lang == "en";
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    let title = if en {
+        format!("{uploads} file{} not uploaded", plural(uploads))
+    } else {
+        format!("还有 {uploads} 张没上传")
+    };
+    let mut message = if en {
+        "Quitting now drops whatever has not finished uploading.".to_string()
+    } else {
+        "现在退出，没传完的图片不会上传。".to_string()
+    };
+    if running > 0 {
+        message.push_str(&match (en, cloud) {
+            (true, true) => format!("\n{running} task{} not submitted yet.", plural(running)),
+            (true, false) => format!("\n{running} generation{} still running.", plural(running)),
+            (false, true) => format!("\n另有 {running} 个任务尚未提交。"),
+            (false, false) => format!("\n另有 {running} 个生成在运行。"),
+        });
+    }
+    if en {
+        (title, message, "Keep Uploading", "Quit Anyway")
+    } else {
+        (title, message, "继续上传", "仍然退出")
+    }
+}
+
+/// Ask before dropping unfinished uploads. The default button keeps the app
+/// running; the window is shown so the progress is in view behind the dialog.
+fn confirm_upload_quit(app: &AppHandle, uploads: u64, running: u64) {
+    if UPLOAD_DIALOG.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    crate::show_main(app);
+    let lang = tray::state(app).lang.unwrap_or_else(|| "zh".to_string());
+    let cloud = crate::library::is_cloud_library(app);
+    let (title, message, keep, quit) = upload_dialog_text(&lang, uploads, running, cloud);
+    let mut dialog = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            keep.to_string(),
+            quit.to_string(),
+        ));
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    let handle = app.clone();
+    dialog.show(move |keep_uploading| {
+        UPLOAD_DIALOG.store(false, Ordering::SeqCst);
+        crate::backend::log_line(
+            &handle,
+            &format!("quit with uploads pending: keep_uploading={keep_uploading}"),
+        );
+        if !keep_uploading {
+            handle.exit(0);
+        }
+    });
+}
+
 /// Handle a quit request. `via_keyboard` is true for ⌘Q only.
 pub fn request(app: &AppHandle, via_keyboard: bool) {
     let running = tray::running_total(app);
+    let uploads = tray::uploads_pending(app);
+    if uploads > 0 {
+        crate::backend::log_line(
+            app,
+            &format!("quit requested via_keyboard={via_keyboard} uploading={uploads}"),
+        );
+        confirm_upload_quit(app, uploads, running);
+        return;
+    }
     if !via_keyboard || running == 0 {
         crate::backend::log_line(
             app,
@@ -342,4 +424,20 @@ fn chord_held() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn chord_held() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_dialog_counts_uploads_and_running_work() {
+        let (title, message, keep, quit) = upload_dialog_text("zh", 3, 0, false);
+        assert_eq!(title, "还有 3 张没上传");
+        assert!(!message.contains('\n'));
+        assert_eq!((keep, quit), ("继续上传", "仍然退出"));
+        let (title, message, ..) = upload_dialog_text("en", 1, 2, false);
+        assert_eq!(title, "1 file not uploaded");
+        assert!(message.ends_with("2 generations still running."));
+    }
 }

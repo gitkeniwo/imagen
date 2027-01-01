@@ -135,12 +135,14 @@ export function useComposerWorkspaces(libraryKey: string | null) {
   // each start from the same stale list and only the last one would survive.
   // Filtering through the cache drops references whose lookup failed.
   const editInputIds = useCallback(
-    (edit: (visibleIds: number[]) => number[] | null) => {
+    (edit: (visibleIds: number[]) => number[] | null, id = activeIdRef.current) => {
       composerTouched.current = true;
-      const id = activeIdRef.current;
-      setWorkspaces((current) =>
-        current.map((workspace) => {
-          if (workspace.id !== id) return workspace;
+      setWorkspaces((current) => {
+        // Closed, or replaced when the stored workspaces loaded, since an
+        // upload started: the images go to the active one instead.
+        const target = current.some((workspace) => workspace.id === id) ? id : activeIdRef.current;
+        return current.map((workspace) => {
+          if (workspace.id !== target) return workspace;
           const visible = workspace.inputIds.filter((item) =>
             imageCache.current.has(item),
           );
@@ -151,8 +153,8 @@ export function useComposerWorkspaces(libraryKey: string | null) {
             inputIds: [...new Set(next)],
             updatedAt: Date.now(),
           };
-        }),
-      );
+        });
+      });
     },
     [],
   );
@@ -169,6 +171,15 @@ export function useComposerWorkspaces(libraryKey: string | null) {
     },
     [cacheImages, editInputIds],
   );
+
+  // For uploads: they finish later, into the workspace they started in.
+  const bindTray = useCallback(() => {
+    const id = activeIdRef.current;
+    return (images: ImageRow[]) => {
+      cacheImages(images);
+      editInputIds((ids) => [...ids, ...images.map((image) => image.id)], id);
+    };
+  }, [cacheImages, editInputIds]);
 
   const addToTray = useCallback(
     (image: ImageRow) => addManyToTray([image]),
@@ -631,6 +642,7 @@ export function useComposerWorkspaces(libraryKey: string | null) {
     clearComposer,
     addToTray,
     addManyToTray,
+    bindTray,
     removeFromTray,
     moveInTray,
     replaceReferences,

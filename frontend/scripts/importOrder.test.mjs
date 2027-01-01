@@ -1,7 +1,7 @@
 // Run: npm test   (node --test, no extra dependencies; Node strips the types)
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BATCH_FILES, importBatches, reverseImportOrder } from "../src/importOrder.ts";
+import { reverseImportOrder } from "../src/importOrder.ts";
 
 const files = (names) => names.map((name) => ({ name, size: 10 }));
 
@@ -9,11 +9,9 @@ const files = (names) => names.map((name) => ({ name, size: 10 }));
 function uploadDrop(drop, nextId, existing = new Set()) {
   const ids = new Map();
   let id = nextId;
-  for (const batch of importBatches(reverseImportOrder(drop))) {
-    for (const f of batch) {
-      if (existing.has(f.name)) continue;
-      ids.set(f.name, id++);
-    }
+  for (const f of reverseImportOrder(drop)) {
+    if (existing.has(f.name)) continue;
+    ids.set(f.name, id++);
   }
   return { ids, nextId: id };
 }
@@ -39,8 +37,6 @@ test("a drop keeps Finder's order in the newest-first Library", () => {
   const { ids } = uploadDrop(drop, 1);
   assert.equal(ids.size, names.length);
   assert.deepEqual(libraryOrder(drop, ids), names);
-  // 40 files still go up in 16-file batches.
-  assert.equal(importBatches(reverseImportOrder(drop)).length, Math.ceil(names.length / BATCH_FILES));
 });
 
 test("a later drop sorts above an earlier drop, each in its own order", () => {

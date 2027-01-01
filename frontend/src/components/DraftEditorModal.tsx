@@ -25,6 +25,7 @@ import { pressable } from "../a11y";
 import { useContextMenu } from "./ui/ContextMenu";
 import { Button, IconButton } from "./ui/Button";
 import { useBackLayer } from "../backStack";
+import { enqueueUpload } from "../uploadQueue";
 import { displayName } from "../displayName";
 
 export default function DraftEditorModal({
@@ -72,7 +73,8 @@ export default function DraftEditorModal({
     existing ? existing.series_id ?? null : seed?.seriesId ?? null,
   );
   const [picker, setPicker] = useState<"input" | "output" | null>(null);
-  const [outputBusy, setOutputBusy] = useState(false);
+  const [outputUploading, setOutputUploading] = useState(0);
+  const outputBusy = outputUploading > 0;
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // Back rejects while the save is in flight, like the disabled Cancel button.
@@ -133,20 +135,18 @@ export default function DraftEditorModal({
     });
   };
 
-  const uploadOutputs = async (files: FileList | null) => {
-    if (!files?.length) return;
-    const images = Array.from(files).filter((file) => file.type.startsWith("image/"));
+  const uploadOutputs = (files: FileList | null) => {
+    const images = Array.from(files ?? []).filter((file) => file.type.startsWith("image/"));
     if (!images.length) return;
-    setOutputBusy(true);
-    setErr(null);
-    try {
-      const result = await api.uploadImages(images);
-      result.images.forEach((img) => addUnique(setOutputs, img));
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setOutputBusy(false);
-    }
+    setOutputUploading((n) => n + 1);
+    enqueueUpload(images, {
+      kind: "library",
+      reversed: false,
+      onSettle: (result) => {
+        if (result.first) setOutputUploading((n) => n - 1);
+        result.images.forEach((img) => addUnique(setOutputs, img));
+      },
+    });
   };
 
   const save = async () => {

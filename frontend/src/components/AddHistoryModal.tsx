@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
   api,
@@ -25,6 +25,7 @@ import { useContextMenu } from "./ui/ContextMenu";
 import { Button, IconButton } from "./ui/Button";
 import Segmented from "./ui/Segmented";
 import { useBackLayer } from "../backStack";
+import { enqueueUpload } from "../uploadQueue";
 import ModelMenu from "./ModelMenu";
 import { displayName } from "../displayName";
 
@@ -109,7 +110,8 @@ export default function AddHistoryModal({
   );
   const [seriesId, setSeriesId] = useState<number | null>(src?.series_id ?? null);
   const [seriesTouched, setSeriesTouched] = useState(false);
-  const [outputBusy, setOutputBusy] = useState(false);
+  const [outputUploading, setOutputUploading] = useState(0);
+  const outputBusy = outputUploading > 0;
   const [outputDrag, setOutputDrag] = useState(false);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -174,23 +176,25 @@ export default function AddHistoryModal({
     setOutputImages((prev) => prev.filter((i) => i.id !== id));
   };
 
-  const uploadOutput = async (files: FileList | null, dropped = false) => {
-    if (!files || !files.length) return;
-    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+  // Uploads settle later: seed from the note/tags as they are by then.
+  const seedRef = useRef(seedMetaIfEmpty);
+  seedRef.current = seedMetaIfEmpty;
+
+  const uploadOutput = (files: FileList | null, dropped = false) => {
+    const list = Array.from(files ?? []).filter((f) => f.type.startsWith("image/"));
     if (!list.length) return;
-    setOutputBusy(true);
-    setErr(null);
-    try {
-      const { images } = await (dropped ? api.uploadDropped(list) : api.uploadImages(list));
-      // Surface the first uploaded image's note/tags, unless the user already
-      // has a selection (see seedMetaIfEmpty).
-      if (images[0]) seedMetaIfEmpty(images[0]);
-      images.forEach((im) => addOutput(im));
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setOutputBusy(false);
-    }
+    setOutputUploading((n) => n + 1);
+    enqueueUpload(list, {
+      kind: "library",
+      reversed: dropped,
+      onSettle: ({ images, first }) => {
+        if (first) setOutputUploading((n) => n - 1);
+        // Surface the first uploaded image's note/tags, unless the user already
+        // has a selection (see seedMetaIfEmpty).
+        if (images[0]) seedRef.current(images[0]);
+        images.forEach((im) => addOutput(im));
+      },
+    });
   };
 
   const moveInput = (from: number, to: number) => {

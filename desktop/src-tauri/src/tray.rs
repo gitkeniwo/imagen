@@ -238,6 +238,11 @@ pub fn running_total(app: &AppHandle) -> u64 {
     )
 }
 
+/// Files the page has not finished uploading (0 once its report goes stale).
+pub fn uploads_pending(app: &AppHandle) -> u64 {
+    activity_number(&state(app).activity, "uploading")
+}
+
 fn quit_blockers(cloud: bool, generating: u64, queued_local: u64) -> u64 {
     if cloud {
         queued_local

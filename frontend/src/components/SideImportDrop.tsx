@@ -1,7 +1,7 @@
 import { type DragEvent as ReactDragEvent, useCallback, useRef, useState } from "react";
-import { api, type Tag } from "../api";
+import type { Tag } from "../api";
 import { isFileDrag, isImageDrag } from "../imageDrag";
-import { importBatches, reverseImportOrder } from "../importOrder";
+import { enqueueUpload } from "../uploadQueue";
 import { useI18n } from "../i18n";
 import { useToast } from "./Toast";
 import Icon from "./ui/Icon";
@@ -23,43 +23,22 @@ export function useSideImportDrop({
   const { t } = useI18n();
   const toast = useToast();
   const [over, setOver] = useState(false);
-  // Files sent so far / total, while an import runs.
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const busy = progress !== null;
   const depth = useRef(0);
 
   const runImport = useCallback(
-    async (files: File[]) => {
+    (files: File[]) => {
       const images = files.filter((f) => !f.type || f.type.startsWith("image/"));
-      if (images.length === 0 || busy) return;
-      const total = { imported: 0, skipped: 0, failed: 0 };
-      let done = 0;
-      setProgress({ done, total: images.length });
-      try {
-        // The Library lists newest ids first, so upload the drop reversed to
-        // show the files in Finder's order while later drops still come first.
-        for (const batch of importBatches(reverseImportOrder(images))) {
-          const res = await api.importImages(batch, tag?.id ?? null);
-          total.imported += res.imported;
-          total.skipped += res.skipped;
-          total.failed += res.failed;
-          done += batch.length;
-          setProgress({ done, total: images.length });
-        }
-      } catch (e) {
-        toast(t("import_failed", { msg: (e as Error).message }));
-      } finally {
-        setProgress(null);
-        // One refresh for the whole drop, also after a partial failure.
-        if (total.imported || total.skipped) onImported();
-      }
-      if (done === images.length) {
-        const text = t("import_done", { n: total.imported, m: total.skipped });
-        toast(
-          total.failed ? `${text} ${t("import_failed_n", { n: total.failed })}` : text,
-          total.failed ? "info" : "success",
-        );
-      }
+      // Progress and failures are the upload tray's; a quick import never
+      // shows it, so that one gets a toast.
+      enqueueUpload(images, {
+        kind: "import",
+        tagId: tag?.id ?? null,
+        onSettle: ({ imported, skipped, aborted, shown }) => {
+          // One refresh for the whole drop, also after a partial failure.
+          if (imported || skipped || aborted) onImported();
+          if (!shown) toast(t("import_done", { n: imported, m: skipped }), "success");
+        },
+      });
     },
     [onImported, t, tag, toast],
   );
@@ -88,24 +67,19 @@ export function useSideImportDrop({
       e.preventDefault();
       depth.current = 0;
       setOver(false);
-      void runImport(Array.from(e.dataTransfer.files));
+      runImport(Array.from(e.dataTransfer.files));
     },
   };
 
-  const overlay =
-    over || busy ? (
-      <div className={`side-import-drop${over ? "" : " busy"}`} aria-hidden={!over}>
-        <span className="file-drop-pill">
-          <Icon name="upload" size="sm" />
-          {progress && !over
-            ? t("import_busy", { done: progress.done, total: progress.total })
-            : tag
-              ? t("import_drop_tag", { tag: tag.name })
-              : t("import_drop_title")}
-        </span>
-        {over && <span className="side-import-hint">{t("import_drop_hint")}</span>}
-      </div>
-    ) : null;
+  const overlay = over ? (
+    <div className="side-import-drop">
+      <span className="file-drop-pill">
+        <Icon name="upload" size="sm" />
+        {tag ? t("import_drop_tag", { tag: tag.name }) : t("import_drop_title")}
+      </span>
+      <span className="side-import-hint">{t("import_drop_hint")}</span>
+    </div>
+  ) : null;
 
   return { handlers, overlay };
 }

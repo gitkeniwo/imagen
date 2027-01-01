@@ -1,3 +1,4 @@
+import { holdRequests } from "../uploads";
 import type { Locator, Page } from "@playwright/test";
 import { contextMenu, expect, test } from "../fixtures";
 import { expectNoHorizontalScroll, libTile, shownLibTile } from "../ui";
@@ -540,4 +541,34 @@ test.describe("tag chip long-press", () => {
     await tap(page, other);
     await expect(other).toHaveClass(/\bon\b/);
   });
+});
+
+test("uploads show a bar above the tabs that opens as a sheet", async ({ page }) => {
+  const held = await holdRequests(page, "**/api/images");
+  await page.locator(".phone-tab").filter({ hasText: "Generate" }).click();
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  await page.locator('.phone-panel:not([hidden]) input[type="file"]').first()
+    .setInputFiles([{ name: "phone-up.png", mimeType: "image/png", buffer: png }]);
+
+  const bar = page.locator(".upload-tray.phone");
+  await expect(bar).toContainText("Uploading 0 / 1");
+  const box = (await bar.boundingBox())!;
+  const tabs = (await page.locator(".phone-tabs").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(tabs.y);
+  // Nor over the composer's docked Generate bar.
+  const dock = (await page.locator(".phone-dock").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(dock.y);
+  await expectNoHorizontalScroll(page);
+
+  await bar.getByRole("button", { name: "Show upload list" }).click();
+  const sheet = page.getByRole("dialog", { name: "Uploads" });
+  await expect(sheet).toBeInViewport({ ratio: 0.9 });
+  await expect(sheet).toContainText("Keep this page open");
+  await expect(sheet.locator(".upload-row")).toContainText("phone-up.png");
+  await held.next();
+  await expect(sheet).toContainText("Uploaded 1");
+  await expect(page.locator(".upload-tray")).toHaveCount(0, { timeout: 8_000 });
 });

@@ -956,11 +956,6 @@ body.resizing-sidebar .side-panel {
   pointer-events: none;
 }
 .side-import-hint { color: var(--muted); font-size: var(--fs-sm); }
-/* Import running after the drop: only the progress pill, panel stays usable. */
-.side-import-drop.busy {
-  inset: auto 0 var(--space-4) 0; padding: 0;
-  border: none; background: none; backdrop-filter: none; -webkit-backdrop-filter: none;
-}
 
 /* Segmented control: a tinted track with the selected option raised. */
 .seg {
@@ -6089,3 +6084,56 @@ label.cl-check-row { margin: 0; cursor: pointer; }
 .cu-bar i { display: block; height: 100%; border-radius: 99px; background: var(--ui-accent); transition: width 0.3s; }
 .rm-row-text span.cu-warn { color: var(--badge-blocked-text); }
 .cu-dialog .btn.cu-cancel { color: var(--danger); }
+
+/* ===== Upload tray ======================================================== */
+.upload-tray {
+  position: fixed; left: 20px; bottom: 20px; z-index: 200;
+  width: min(340px, calc(100vw - 40px));
+  padding: var(--space-2) var(--space-2_5);
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--fs-sm);
+}
+.upload-head { display: flex; align-items: center; gap: var(--space-1_5); min-height: 24px; }
+.upload-head > .icon { flex: none; }
+.upload-ok { color: var(--ok); }
+.upload-bad { color: var(--warning); }
+.upload-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: var(--space-2); font-variant-numeric: tabular-nums; }
+.upload-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.upload-eta { color: var(--muted); white-space: nowrap; }
+.upload-head .btn-sm { flex: none; min-height: 24px; padding: 0 var(--space-1_5); }
+.upload-head .icon-button { flex: none; width: 24px; height: 24px; }
+.upload-bar { display: block; height: 3px; margin-top: var(--space-1_5); border-radius: 2px; background: var(--spinner-track); overflow: hidden; }
+.upload-bar > span { display: block; height: 100%; background: var(--ui-accent); transition: width 0.15s linear; }
+.upload-list { list-style: none; margin: var(--space-1_5) 0 0; padding: 0; max-height: min(224px, 40vh); overflow-y: auto; }
+.upload-row { display: flex; align-items: center; gap: var(--space-2); height: 28px; }
+.upload-thumb { flex: none; width: 20px; height: 20px; border-radius: var(--radius-xs); object-fit: cover; background: var(--panel-2); }
+.upload-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload-state { flex: none; display: flex; align-items: center; gap: var(--space-1); color: var(--muted); font-variant-numeric: tabular-nums; }
+.upload-row.done .upload-state { color: var(--ok); }
+.upload-row.failed .upload-state { color: var(--danger); }
+.upload-state .link-btn { font-size: inherit; }
+.upload-row-bar { width: 72px; margin: 0; }
+/* The viewer is immersive; a dialog opened over it still shows the tray. */
+body:has(.viewer-overlay):not(:has(.overlay)) .upload-tray { display: none; }
+/* Clear of the library's floating selection bar. */
+body:has(.side-panel .selbar) .upload-tray:not(.phone):not(.upload-sheet) { bottom: 120px; }
+
+/* Phone: a bar above the tab bar (16px + ~58px tall), or a bottom sheet. */
+.upload-tray.phone {
+  left: var(--space-2); right: var(--space-2); width: auto;
+  bottom: calc(82px + env(safe-area-inset-bottom)); z-index: 62;
+}
+/* And of the composer's docked Generate bar, as measured (Generate.tsx). */
+body:has(.phone-panel:not([hidden]) .phone-dock) .upload-tray.phone { bottom: calc(var(--phone-dock-reach, 170px) + var(--space-2)); }
+body:has(.phone-panel:not([hidden]) .selbar) .upload-tray.phone { bottom: calc(180px + env(safe-area-inset-bottom)); }
+.upload-tray.phone .upload-title, .upload-tray.upload-sheet .upload-title { min-height: 28px; align-items: center; }
+.upload-scrim { position: fixed; inset: 0; z-index: 199; background: var(--overlay-bg); }
+.upload-tray.upload-sheet {
+  left: 0; right: 0; bottom: 0; width: auto;
+  border-radius: var(--radius-island) var(--radius-island) 0 0; border-bottom: 0;
+  padding: var(--space-3) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));
+}
+.upload-note { margin: var(--space-0_5) 0 0; color: var(--muted); }
+.upload-tray.upload-sheet .upload-list { max-height: 55dvh; overscroll-behavior: contain; }
