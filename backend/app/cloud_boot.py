@@ -136,9 +136,33 @@ def drop_privileges_if_root(data_dir: Path, username: str = "imagen") -> None:
     os.environ["USER"] = username
 
 
+def _duration(name: str, value: str) -> str:
+    text = value.strip()
+    if not re.fullmatch(r"[1-9][0-9]*(s|m|h)", text):
+        raise BootError(f"{name} must look like 10s, 5m or 1h, not {value!r}")
+    return text
+
+
+def _interval(name: str, default: str) -> str:
+    return _duration(name, os.environ.get(name) or default)
+
+
 def render_litestream_config(db_path: Path, backup_s3: S3Config) -> str:
     """Render a Litestream 0.5.x YAML configuration without enabling metrics."""
+    # Every check lists the bucket, even when nothing was written, and some
+    # stores bill those calls. The defaults (L0 check every 15 s, L1 every
+    # 30 s) come to thousands a day for an idle database.
+    sync = _interval("IMAGEN_LITESTREAM_SYNC_INTERVAL", "10s")
+    l0_check = _interval("IMAGEN_LITESTREAM_L0_CHECK_INTERVAL", "1h")
+    levels = (os.environ.get("IMAGEN_LITESTREAM_COMPACTION") or "5m,1h,6h").split(",")
+    levels = [_duration("IMAGEN_LITESTREAM_COMPACTION", v) for v in levels]
+    if len(levels) > 8:
+        raise BootError("IMAGEN_LITESTREAM_COMPACTION takes at most 8 intervals")
     lines = [
+        f"sync-interval: {sync}",
+        f"l0-retention-check-interval: {l0_check}",
+        "levels:",
+        *[f"  - interval: {level}" for level in levels],
         "snapshot:",
         "  interval: 24h",
         "  retention: 168h",

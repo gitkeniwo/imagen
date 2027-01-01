@@ -73,6 +73,9 @@ All cloud configuration comes from environment variables. Missing required varia
 | `IMAGEN_PORT` | No | `8000` | Listening port (`1`–`65535`) passed to `uvicorn`. |
 | `IMAGEN_CLOUD_DEV` | Dev/test only | — | Set `1` only for local HTTP testing (`http://localhost:<port>` or `http://127.0.0.1:<port>`). Refuses non-loopback bind hosts. **Never use in production.** |
 | `IMAGEN_DISABLE_LITESTREAM` | Dev/test only | — | Set `1` (only effective with `IMAGEN_CLOUD_DEV=1`) to run `uvicorn` directly without Litestream. |
+| `IMAGEN_LITESTREAM_SYNC_INTERVAL` | No | `10s` | How long a write may wait before it is uploaded. |
+| `IMAGEN_LITESTREAM_L0_CHECK_INTERVAL` | No | `1h` | How often old L0 files are cleaned up. Each check lists the bucket. |
+| `IMAGEN_LITESTREAM_COMPACTION` | No | `5m,1h,6h` | Compaction intervals, at most 8. Each may list the bucket. |
 
 ### Note on `IMAGEN_CLIENT_IP_HEADER`
 
@@ -217,6 +220,7 @@ No library migration is needed when adding or removing generation credentials la
 
 - `cloud_boot` launches `litestream replicate` supervising `uvicorn` (`--timeout-graceful-shutdown 20`). If Litestream exits, the container exits so it never silently runs without backups.
 - Litestream replicates SQLite WAL changes continuously to `litestream/` in the backup bucket with a **24-hour snapshot interval** (`snapshot.interval: 24h`) and **7-day retention** (`snapshot.retention: 168h`). No Litestream metrics port is exposed.
+- The intervals are longer than Litestream's own defaults because every check lists the bucket, even when nothing changed, and some stores (Backblaze B2, for one) bill those calls. Shorter values give finer recovery points at the cost of more requests.
 - **14-day delayed object deletion**: purging an image removes its SQLite rows and queues the S3 key in `pending_object_deletes` for 14 days before a daily background job (max 500 objects/run) deletes it from S3. This ensures backups from the last 7–14 days still have matching S3 objects.
 - **Backup status**: checked on demand in **Settings › Storage** (cached 30 s). If no database writes occurred since the last replicated file, status reports "up to date" rather than warning on timestamp age.
 
