@@ -43,6 +43,8 @@ import UsageDashboard from "./components/UsageDashboard";
 import ImageViewer, { loadSeriesViewerContext, type ViewerPager, type ViewerSeriesContext } from "./components/ImageViewer";
 import { SeriesNavProvider } from "./seriesContext";
 import HoverPeek from "./components/HoverPeek";
+import UploadTray from "./components/UploadTray";
+import { usePendingUploads } from "./uploadQueue";
 import FullscreenManager, { type ManagerPanel } from "./components/FullscreenManager";
 import Drafts from "./pages/Drafts";
 import Bin from "./pages/Bin";
@@ -173,6 +175,7 @@ export default function App() {
     clearComposer,
     addToTray,
     addManyToTray,
+    bindTray,
     removeFromTray,
     moveInTray,
     replaceReferences,
@@ -339,8 +342,9 @@ export default function App() {
     (task) => task.status === "running" && task.phase?.phase === "waiting",
   ).length;
   // Latest values for the heartbeat interval, which must not re-arm on change.
-  const clientState = useRef({ queued: 0, running: 0, lang });
-  clientState.current = { queued: queuedCount, running: runningCount, lang };
+  const uploading = usePendingUploads();
+  const clientState = useRef({ queued: 0, running: 0, uploading: 0, lang });
+  clientState.current = { queued: queuedCount, running: runningCount, uploading, lang };
 
   useEffect(() => {
     if (!isDesktopHost) return;
@@ -349,7 +353,7 @@ export default function App() {
       desktopApi.reportClient(clientState.current).catch(() => {});
     }, 300);
     return () => window.clearTimeout(id);
-  }, [isDesktopHost, queuedCount, runningCount, lang]);
+  }, [isDesktopHost, queuedCount, runningCount, uploading, lang]);
 
   useEffect(() => {
     if (!isDesktopHost) return;
@@ -1343,6 +1347,7 @@ export default function App() {
               prefill={prefill}
               consumePrefill={consumePrefill}
               addManyToTray={addManyToTray}
+              bindTray={bindTray}
               trayIds={trayIds}
               onRemoveFromTray={removeFromTrayRow}
               removeFromTray={removeFromTray}
@@ -1437,6 +1442,7 @@ export default function App() {
                 prefill={prefill}
                 consumePrefill={consumePrefill}
                 addManyToTray={addManyToTray}
+                bindTray={bindTray}
                 trayIds={trayIds}
                 onRemoveFromTray={removeFromTrayRow}
                 removeFromTray={removeFromTray}
@@ -1581,6 +1587,8 @@ export default function App() {
       )}
 
       <HoverPeek />
+
+      <UploadTray />
 
       {viewer && (
         <ImageViewer

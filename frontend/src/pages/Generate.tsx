@@ -46,6 +46,7 @@ export default function Generate({
   prefill,
   consumePrefill,
   addManyToTray,
+  bindTray,
   trayIds,
   onRemoveFromTray,
   removeFromTray,
@@ -84,6 +85,7 @@ export default function Generate({
   prefill: Prefill | null;
   consumePrefill: () => void;
   addManyToTray: (imgs: ImageRow[]) => void;
+  bindTray: () => (imgs: ImageRow[]) => void;
   trayIds: number[];
   onRemoveFromTray: (img: ImageRow) => void;
   removeFromTray: (id: number) => void;
@@ -146,6 +148,26 @@ export default function Generate({
   const [clearOpen, setClearOpen] = useState(false);
   const composerRef = useRef<HTMLDivElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  // The upload bar sits on top of the dock, whose height varies (a warning
+  // line above the button): publish how far up from the window it reaches.
+  const dockRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const dock = dockRef.current;
+    if (!dock) return;
+    const publish = () => {
+      // Hidden while another tab is showing: keep the last real value.
+      if (!dock.offsetHeight) return;
+      const reach = window.innerHeight - dock.getBoundingClientRect().top;
+      document.documentElement.style.setProperty("--phone-dock-reach", `${Math.round(reach)}px`);
+    };
+    const observer = new ResizeObserver(publish);
+    observer.observe(dock);
+    window.addEventListener("resize", publish);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", publish);
+    };
+  }, [phone]);
   const createWorkspaceAndFocus = () => {
     const created = onCreateWorkspace();
     if (created) {
@@ -312,6 +334,7 @@ export default function Generate({
             dropTarget={composerRef}
             tray={tray}
             onAdd={addManyToTray}
+            bindUploadTarget={bindTray}
             onRemove={removeFromTray}
             onMove={moveInTray}
             onPickLibrary={() => setPickingRefs(true)}
@@ -488,7 +511,7 @@ export default function Generate({
 
       {phone && (
         <>
-          <div className="phone-dock">
+          <div className="phone-dock" ref={dockRef}>
             {catalogLoaded && !isReady(provider) && (
               isCloud ? (
                 <span className="phone-dock-note muted small">

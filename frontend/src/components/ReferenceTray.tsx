@@ -11,6 +11,7 @@ import Menu from "./ui/Menu";
 import { displayName } from "../displayName";
 import { downloadImage } from "./GenerationCard";
 import { useToast } from "./Toast";
+import { enqueueUpload } from "../uploadQueue";
 import { pressable } from "../a11y";
 import {
   type ContextMenuSection,
@@ -38,6 +39,7 @@ const isTextEntry = (el: HTMLElement | null) => {
 export default function ReferenceTray({
   tray,
   onAdd,
+  bindUploadTarget,
   onRemove,
   onMove,
   dropTarget,
@@ -49,6 +51,9 @@ export default function ReferenceTray({
 }: {
   tray: ImageRow[];
   onAdd: (imgs: ImageRow[]) => void;
+  // Where uploads started now should land, if the owner can change meanwhile
+  // (composer workspaces). Defaults to `onAdd`.
+  bindUploadTarget?: () => (imgs: ImageRow[]) => void;
   onRemove: (id: number) => void;
   onMove: (from: number, to: number) => void;
   // Element that takes drops from anywhere on the page (the composer card).
@@ -69,7 +74,9 @@ export default function ReferenceTray({
   const toast = useToast();
   const { open: openContextMenu } = useContextMenu();
   const [drag, setDrag] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // Upload batches still running.
+  const [uploading, setUploading] = useState(0);
+  const busy = uploading > 0;
   const [err, setErr] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const dragIdx = useRef<number | null>(null);
@@ -132,27 +139,25 @@ export default function ReferenceTray({
     });
   };
 
-  const upload = useCallback(async (files: FileList | File[], dropped = false) => {
+  const upload = useCallback((files: FileList | File[], dropped = false) => {
     const all = Array.from(files);
     const list = all.filter(isSupportedUpload);
     const rejected = all.some(
       (f) => f.type.toLowerCase().startsWith("image/") && !isSupportedUpload(f),
     );
-    if (!list.length) {
-      if (rejected) setErr(t("upload_unsupported_types"));
-      return;
-    }
-    setBusy(true);
     setErr(rejected ? t("upload_unsupported_types") : null);
-    try {
-      const { images } = await (dropped ? api.uploadDropped(list) : api.uploadImages(list));
-      onAdd(images);
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }, [onAdd, t]);
+    if (!list.length) return;
+    const add = bindUploadTarget?.() ?? onAdd;
+    setUploading((n) => n + 1);
+    enqueueUpload(list, {
+      kind: "library",
+      reversed: dropped,
+      onSettle: ({ images, first }) => {
+        if (first) setUploading((n) => n - 1);
+        if (images.length) add(images);
+      },
+    });
+  }, [onAdd, bindUploadTarget, t]);
 
   // Cmd/Ctrl+V in the composer adds clipboard images through the same upload
   // path as drag/drop and the file picker. Text-only pastes are untouched, and
@@ -388,7 +393,6 @@ export default function ReferenceTray({
                   className="tray-add"
                   aria-label={t("phone_add")}
                   aria-expanded={open}
-                  disabled={busy}
                   onClick={toggle}
                 >
                   {busy ? <span className="spinner" /> : <Icon name="add" />}
@@ -403,7 +407,6 @@ export default function ReferenceTray({
                 icon="upload"
                 aria-label={t("upload_short")}
                 title={t("tray_drop_hint")}
-                disabled={busy}
                 onClick={() => fileInput.current?.click()}
               >
                 {busy ? <span className="spinner" /> : t("upload_short")}
