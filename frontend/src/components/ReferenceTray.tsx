@@ -132,7 +132,7 @@ export default function ReferenceTray({
     });
   };
 
-  const upload = useCallback(async (files: FileList | File[]) => {
+  const upload = useCallback(async (files: FileList | File[], dropped = false) => {
     const all = Array.from(files);
     const list = all.filter(isSupportedUpload);
     const rejected = all.some(
@@ -145,7 +145,7 @@ export default function ReferenceTray({
     setBusy(true);
     setErr(rejected ? t("upload_unsupported_types") : null);
     try {
-      const { images } = await api.uploadImages(list);
+      const { images } = await (dropped ? api.uploadDropped(list) : api.uploadImages(list));
       onAdd(images);
     } catch (e) {
       setErr((e as Error).message);
@@ -182,7 +182,7 @@ export default function ReferenceTray({
   const addDropped = (dt: DataTransfer) => {
     const img = readImageDrag(dt);
     if (img) onAdd([img]);
-    else if (dt.files.length) upload(dt.files);
+    else if (dt.files.length) upload(dt.files, true);
   };
 
   // Page-wide drag (composer only): everything but `dropTarget` is blurred and

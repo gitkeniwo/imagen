@@ -130,6 +130,45 @@ test("a multi-file drop keeps Finder's order in the newest-first Library", async
   ]);
 });
 
+test("a drop on the input tray keeps the same order in the tray and in the Library", async ({ page }) => {
+  await page.evaluate(async () => {
+    const dt = new DataTransfer();
+    for (let i = 1; i <= 3; i++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 9;
+      canvas.height = 7;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = `rgb(40, ${i * 60}, 90)`;
+      ctx.fillRect(0, 0, 9, 7);
+      const blob = await new Promise<Blob>((done) => canvas.toBlob((b) => done(b!), "image/png"));
+      dt.items.add(new File([blob], `tray-order-${i}.png`, { type: "image/png" }));
+    }
+    const target = document.querySelector(".main-col .tray")!;
+    const r = target.getBoundingClientRect();
+    const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    const fire = (type: string) =>
+      target.dispatchEvent(
+        new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, ...at }),
+      );
+    fire("dragenter");
+    fire("dragover");
+    fire("drop");
+  });
+  const chips = page.locator(".main-col .tray .chip img");
+  await expect(chips).toHaveCount(3);
+  for (const n of [1, 2, 3]) {
+    await expect(chips.nth(n - 1)).toHaveAttribute("alt", new RegExp(`tray-order-${n}`));
+  }
+  const body = await (
+    await page.request.get("/api/images?limit=50&q=tray-order-")
+  ).json();
+  expect(body.images.map((i: Img) => i.filename)).toEqual([
+    "tray-order-1.png",
+    "tray-order-2.png",
+    "tray-order-3.png",
+  ]);
+});
+
 test("a file dragged over the right panel raises the composer drop box, not the import overlay", async ({ page }) => {
   const existing = await imageByName(page, "texture-terrazzo.png");
   await dragFiles(page, ".main-col .main-panel", existing.id, "over");

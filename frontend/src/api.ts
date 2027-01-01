@@ -1,3 +1,4 @@
+import { reverseImportOrder } from "./importOrder";
 import { generatedDate, isDefaultGeneratedName } from "./displayName";
 import type {
   AuthenticationCredentialJSON,
@@ -745,6 +746,12 @@ export const api = {
     const fd = new FormData();
     files.forEach((f) => fd.append("files", f));
     return handle(await fetch("/api/images", { method: "POST", body: fd }));
+  },
+  // Files dropped on an input/output zone: uploaded reversed so the Library
+  // shows Finder's order (see importOrder.ts); rows come back in drop order.
+  async uploadDropped(files: File[]): Promise<{ images: ImageRow[] }> {
+    const { images } = await this.uploadImages(reverseImportOrder(files));
+    return { images: reverseImportOrder(images) };
   },
   // Drag-to-import: new files become Imported (bare manual record, optional
   // tag); files already in the library are skipped untouched.

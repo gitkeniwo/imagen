@@ -177,14 +177,14 @@ export default function AddHistoryModal({
     setOutputImages((prev) => prev.filter((i) => i.id !== id));
   };
 
-  const uploadOutput = async (files: FileList | null) => {
+  const uploadOutput = async (files: FileList | null, dropped = false) => {
     if (!files || !files.length) return;
     const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
     if (!list.length) return;
     setOutputBusy(true);
     setErr(null);
     try {
-      const { images } = await api.uploadImages(list);
+      const { images } = await (dropped ? api.uploadDropped(list) : api.uploadImages(list));
       // Surface the first uploaded image's note/tags, unless the user already
       // has a selection (see seedMetaIfEmpty).
       if (images[0]) seedMetaIfEmpty(images[0]);
@@ -326,7 +326,7 @@ export default function AddHistoryModal({
                   setOutputDrag(false);
                   const picked = readImageDrag(e.dataTransfer);
                   if (picked) pickOutput(picked);
-                  else uploadOutput(e.dataTransfer.files);
+                  else uploadOutput(e.dataTransfer.files, true);
                 }}
               >
                 {outputImages.map((im) => (
