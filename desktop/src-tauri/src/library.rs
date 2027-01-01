@@ -4,6 +4,7 @@
 //! checks. The backend repeats validation independently before importing
 //! `app.db`, so a Rust bug cannot cause an empty library to be created.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -14,17 +15,18 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use tauri::menu::{CheckMenuItem, MenuEvent};
+use tauri::menu::{CheckMenuItem, MenuEvent, PredefinedMenuItem};
 use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::backend::{self, BackendState};
+use crate::backend::{self, BackendState, StartFailure};
 use crate::ui_store;
 
 pub const CHANGE_LIBRARY_MENU_ID: &str = "change-library";
-/// App menu › 打开最近的图库; items are `open-recent-menu/<n>`, an index into
-/// the shell's own recent list (same as `imagen-action://open-recent/<n>`).
+/// App menu › 打开最近的图库; local items are `open-recent-menu/<n>` (an index
+/// into the shell's own recent list), cloud items are `open-cloud-menu/<id>`.
 pub const RECENT_MENU_ID: &str = "open-recent-menu";
+pub const CLOUD_MENU_ID: &str = "open-cloud-menu";
 pub const ACTION_SCHEME: &str = "imagen-action";
 pub const CHANGE_LIBRARY_ACTION: &str = "change-library";
 pub const REVEAL_LIBRARY_ACTION: &str = "reveal-library";
@@ -39,6 +41,19 @@ pub const OPEN_RECENT_ACTION: &str = "open-recent";
 /// that carries a path: the shell validates it and asks the user to confirm in
 /// a native dialog before anything changes.
 pub const OPEN_PATH_ACTION: &str = "open-path";
+/// `imagen-action://open-cloud/<uuid>` — switch to a cloud library registered
+/// in `cloud.json`. Never carries a URL or token.
+pub const OPEN_CLOUD_ACTION: &str = "open-cloud";
+/// `imagen-action://connect-cloud` — open `/connect` (directly on a running
+/// backend, or via an unconnected gateway from Startup).
+pub const CONNECT_CLOUD_ACTION: &str = "connect-cloud";
+/// `imagen-action://cancel-connect` — leave the unconnected gateway and return
+/// to the startup page.
+pub const CANCEL_CONNECT_ACTION: &str = "cancel-connect";
+/// `imagen-action://open-cloud-web` — open the current cloud library's public
+/// address (from `cloud.json`) in the system browser.
+pub const OPEN_CLOUD_WEB_ACTION: &str = "open-cloud-web";
+pub const CONNECT_PATH: &str = "/connect";
 const RECENT_KEY: &str = "recent_libraries";
 const MAX_RECENT: usize = 8;
 pub const CONFIG_VERSION: u64 = 1;
@@ -84,10 +99,49 @@ impl LibraryMode {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct LibrarySelection {
-    pub path: PathBuf,
-    pub mode: LibraryMode,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibrarySelection {
+    Local { path: PathBuf, mode: LibraryMode },
+    Cloud(String),
+    ConnectCloud,
+}
+
+impl LibrarySelection {
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::Local { path, .. } => Some(path),
+            Self::Cloud(_) | Self::ConnectCloud => None,
+        }
+    }
+
+    pub fn cloud_id(&self) -> Option<&str> {
+        match self {
+            Self::Cloud(id) => Some(id),
+            Self::Local { .. } | Self::ConnectCloud => None,
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud(_) | Self::ConnectCloud)
+    }
+
+    pub fn is_active_library(&self) -> bool {
+        matches!(self, Self::Local { .. } | Self::Cloud(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopConfigData {
+    pub library: Option<PathBuf>,
+    pub cloud: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudLibraryEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub opened_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +184,193 @@ fn default_config_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("无法解析配置目录：{e}"))
 }
 
-fn read_config(path: &Path) -> Result<Option<PathBuf>, String> {
+pub fn is_valid_library_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_opened_at(val: Option<&serde_json::Value>) -> u64 {
+    let Some(val) = val else {
+        return 0;
+    };
+    if let Some(secs) = val.as_u64() {
+        return secs;
+    }
+    let Some(raw) = val.as_str() else {
+        return 0;
+    };
+    let s = raw.trim();
+    if s.len() < 19 {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') || bytes[13] != b':' || bytes[16] != b':' {
+        return 0;
+    }
+    let Ok(year) = s[0..4].parse::<i64>() else { return 0 };
+    let Ok(month) = s[5..7].parse::<i64>() else { return 0 };
+    let Ok(day) = s[8..10].parse::<i64>() else { return 0 };
+    let Ok(hour) = s[11..13].parse::<i64>() else { return 0 };
+    let Ok(min) = s[14..16].parse::<i64>() else { return 0 };
+    let Ok(sec) = s[17..19].parse::<i64>() else { return 0 };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return 0;
+    }
+    let mut ts = days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec;
+    // Handle optional fractional seconds followed by Z or ±HH:MM offset.
+    let mut tail = &s[19..];
+    if let Some(rest) = tail.strip_prefix('.') {
+        let frac_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        tail = &rest[frac_len..];
+    }
+    if let Some(offset_part) = tail.strip_prefix('+').or_else(|| tail.strip_prefix('-')) {
+        let sign = if tail.starts_with('+') { 1i64 } else { -1i64 };
+        if offset_part.len() >= 5 && offset_part.as_bytes()[2] == b':' {
+            if let (Ok(oh), Ok(om)) = (
+                offset_part[0..2].parse::<i64>(),
+                offset_part[3..5].parse::<i64>(),
+            ) {
+                ts -= sign * (oh * 3600 + om * 60);
+            }
+        }
+    }
+    u64::try_from(ts).unwrap_or(0)
+}
+
+/// Read `cloud.json` (read-only from Rust per D5). Missing, empty, or corrupt
+/// files cleanly return an empty list.
+pub fn read_cloud_libraries_from_path(path: &Path) -> Vec<CloudLibraryEntry> {
+    let data = match fs::read(path) {
+        Ok(data) if !data.is_empty() => data,
+        _ => return Vec::new(),
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else {
+        return Vec::new();
+    };
+    let Some(obj) = value.as_object() else {
+        return Vec::new();
+    };
+    if let Some(ver) = obj.get("version").and_then(serde_json::Value::as_u64) {
+        if ver != CONFIG_VERSION {
+            return Vec::new();
+        }
+    }
+    let Some(items) = obj.get("libraries").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(entry) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| is_valid_library_id(id))
+        else {
+            continue;
+        };
+        let Some(url) = entry
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(|u| u.trim_end_matches('/'))
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let opened_at = parse_opened_at(entry.get("opened_at"));
+        out.push(CloudLibraryEntry {
+            id: id.to_string(),
+            name,
+            url: url.to_string(),
+            opened_at,
+        });
+    }
+    out
+}
+
+pub fn cloud_libraries(app: &AppHandle) -> Vec<CloudLibraryEntry> {
+    let Some(path) = ui_store::cloud_path(app) else {
+        return Vec::new();
+    };
+    read_cloud_libraries_from_path(&path)
+}
+
+pub fn find_cloud_library(app: &AppHandle, id: &str) -> Option<CloudLibraryEntry> {
+    cloud_libraries(app).into_iter().find(|item| item.id == id)
+}
+
+pub fn current_selection(app: &AppHandle) -> Option<LibrarySelection> {
+    let state = app.state::<BackendState>();
+    let config = state.config.read().unwrap_or_else(|p| p.into_inner());
+    config.library.clone()
+}
+
+/// The manifest entry of the open cloud library. A library that vanished from
+/// `cloud.json` while open is still a cloud library, named by its id.
+pub fn current_cloud(app: &AppHandle) -> Option<CloudLibraryEntry> {
+    let selection = current_selection(app)?;
+    let id = selection.cloud_id()?;
+    Some(find_cloud_library(app, id).unwrap_or_else(|| CloudLibraryEntry {
+        id: id.to_string(),
+        name: id.to_string(),
+        url: String::new(),
+        opened_at: 0,
+    }))
+}
+
+pub fn is_cloud_library(app: &AppHandle) -> bool {
+    matches!(current_selection(app), Some(LibrarySelection::Cloud(_)))
+}
+
+/// `https://imagen.example.com` -> `imagen.example.com`, for display.
+pub fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+pub fn read_config(path: &Path) -> Result<Option<DesktopConfigData>, String> {
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -147,24 +387,47 @@ fn read_config(path: &Path) -> Result<Option<PathBuf>, String> {
             "配置版本不支持：{version}（期望 {CONFIG_VERSION}）"
         ));
     }
-    let raw = value
-        .get("library")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "配置缺少 library".to_string())?;
-    let path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        return Err("配置里的 library 必须是绝对路径".to_string());
+
+    let library = match value.get("library") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let p = PathBuf::from(trimmed);
+                if !p.is_absolute() {
+                    return Err("配置里的 library 必须是绝对路径".to_string());
+                }
+                Some(p)
+            }
+        }
+        Some(_) => return Err("配置里的 library 必须是字符串".to_string()),
+    };
+
+    let cloud = match value.get("cloud") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_valid_library_id(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                return Err("配置里的 cloud 格式无效".to_string());
+            }
+        }
+        Some(_) => return Err("配置里的 cloud 必须是字符串".to_string()),
+    };
+
+    if library.is_none() && cloud.is_none() {
+        return Err("配置缺少 library".to_string());
     }
-    Ok(Some(path))
+
+    Ok(Some(DesktopConfigData { library, cloud }))
 }
 
-/// Atomically replace the config file: write a sibling temp file, fsync, rename.
-pub fn write_config(path: &Path, library: &Path) -> Result<(), String> {
-    if !library.is_absolute() {
-        return Err("图库路径必须是绝对路径".to_string());
-    }
+fn atomic_write_json_value(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "配置文件没有父目录".to_string())?;
@@ -180,11 +443,8 @@ pub fn write_config(path: &Path, library: &Path) -> Result<(), String> {
         std::process::id(),
         stamp
     ));
-    let bytes = serde_json::to_vec_pretty(&json!({
-        "version": CONFIG_VERSION,
-        "library": library.to_string_lossy(),
-    }))
-    .map_err(|e| format!("无法序列化配置：{e}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|e| format!("无法序列化配置：{e}"))?;
     let result = (|| -> Result<(), String> {
         let mut file = File::create(&tmp)
             .map_err(|e| format!("无法创建临时配置 {}：{e}", tmp.display()))?;
@@ -200,6 +460,52 @@ pub fn write_config(path: &Path, library: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Atomically replace the config file for a local library selection.
+pub fn write_config(path: &Path, library: &Path) -> Result<(), String> {
+    if !library.is_absolute() {
+        return Err("图库路径必须是绝对路径".to_string());
+    }
+    atomic_write_json_value(
+        path,
+        &json!({
+            "version": CONFIG_VERSION,
+            "library": library.to_string_lossy(),
+        }),
+    )
+}
+
+/// Atomically replace the config file for a cloud library selection while
+/// preserving any existing local `library` path so downgrading still opens it.
+pub fn write_cloud_config(path: &Path, cloud_id: &str) -> Result<(), String> {
+    if !is_valid_library_id(cloud_id) {
+        return Err("无效的云端图库 ID".to_string());
+    }
+    let preserved_library = read_config(path).ok().flatten().and_then(|cfg| cfg.library);
+    let value = match preserved_library {
+        Some(lib) => json!({
+            "version": CONFIG_VERSION,
+            "library": lib.to_string_lossy(),
+            "cloud": cloud_id,
+        }),
+        None => json!({
+            "version": CONFIG_VERSION,
+            "cloud": cloud_id,
+        }),
+    };
+    atomic_write_json_value(path, &value)
+}
+
+pub fn write_config_for_selection(
+    path: &Path,
+    selection: &LibrarySelection,
+) -> Result<(), String> {
+    match selection {
+        LibrarySelection::Local { path: lib, .. } => write_config(path, lib),
+        LibrarySelection::Cloud(id) => write_cloud_config(path, id),
+        LibrarySelection::ConnectCloud => Ok(()),
+    }
 }
 
 fn sqlite_header_ok(path: &Path) -> Result<(), String> {
@@ -280,7 +586,7 @@ pub fn resolve_startup(
         return Ok(Startup {
             test_mode,
             config_path: None,
-            library: Some(LibrarySelection {
+            library: Some(LibrarySelection::Local {
                 path,
                 mode: LibraryMode::Auto,
             }),
@@ -311,30 +617,76 @@ pub fn resolve_startup(
             notice: None,
             log_dir,
         }),
-        Ok(Some(library)) => match validate_existing(&library) {
-            Ok(()) => Ok(Startup {
-                test_mode,
-                config_path: Some(config_path),
-                library: Some(LibrarySelection {
-                    path: library,
-                    mode: LibraryMode::Existing,
-                }),
-                problem: None,
-                notice: None,
-                log_dir,
-            }),
-            Err(reason) => Ok(Startup {
-                test_mode,
-                config_path: Some(config_path),
-                library: None,
-                problem: Some(LibraryProblem {
-                    path: library,
-                    reason,
-                }),
-                notice: None,
-                log_dir,
-            }),
-        },
+        Ok(Some(cfg)) => {
+            if let Some(cloud_id) = cfg.cloud {
+                let cloud_path = config_path
+                    .parent()
+                    .map(|parent| parent.join(ui_store::CLOUD_FILE));
+                let exists = cloud_path
+                    .as_deref()
+                    .map(|p| {
+                        read_cloud_libraries_from_path(p)
+                            .iter()
+                            .any(|entry| entry.id == cloud_id)
+                    })
+                    .unwrap_or(false);
+                if exists {
+                    Ok(Startup {
+                        test_mode,
+                        config_path: Some(config_path),
+                        library: Some(LibrarySelection::Cloud(cloud_id)),
+                        problem: None,
+                        notice: None,
+                        log_dir,
+                    })
+                } else {
+                    Ok(Startup {
+                        test_mode,
+                        config_path: Some(config_path),
+                        library: None,
+                        problem: None,
+                        notice: Some(format!(
+                            "上次打开的云端图库已不在清单中（{cloud_id}），请重新选择或连接。"
+                        )),
+                        log_dir,
+                    })
+                }
+            } else if let Some(library) = cfg.library {
+                match validate_existing(&library) {
+                    Ok(()) => Ok(Startup {
+                        test_mode,
+                        config_path: Some(config_path),
+                        library: Some(LibrarySelection::Local {
+                            path: library,
+                            mode: LibraryMode::Existing,
+                        }),
+                        problem: None,
+                        notice: None,
+                        log_dir,
+                    }),
+                    Err(reason) => Ok(Startup {
+                        test_mode,
+                        config_path: Some(config_path),
+                        library: None,
+                        problem: Some(LibraryProblem {
+                            path: library,
+                            reason,
+                        }),
+                        notice: None,
+                        log_dir,
+                    }),
+                }
+            } else {
+                Ok(Startup {
+                    test_mode,
+                    config_path: Some(config_path),
+                    library: None,
+                    problem: None,
+                    notice: Some("配置缺少图库信息。".to_string()),
+                    log_dir,
+                })
+            }
+        }
         Err(notice) => Ok(Startup {
             test_mode,
             config_path: Some(config_path),
@@ -402,18 +754,15 @@ pub fn request_change_library(app: &AppHandle) {
             backend::log_line(&handle, "library change ignored: already in progress");
             return;
         }
-        let current = {
-            let config = state
-                .config
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            config.library.as_ref().map(|lib| lib.path.clone())
-        };
-        let mut query = match current {
-            Some(path) => format!(
-                "change=1&{}",
-                query_pair("path", &path.to_string_lossy())
-            ),
+        let current = current_selection(&handle);
+        // While not yet connected there is nothing to keep running: this is
+        // the same as cancelling the connection.
+        if current == Some(LibrarySelection::ConnectCloud) {
+            leave_connect(&handle);
+            return;
+        }
+        let mut query = match &current {
+            Some(selection) => format!("change=1&{}", selection_query(&handle, selection)),
             None => String::new(),
         };
         // In a debug build with an injected pick path, auto-select it so the
@@ -438,6 +787,21 @@ pub fn show_problem(app: &AppHandle, path: &Path, reason: &str) {
     let query = format!(
         "error=1&{}&{}",
         query_pair("path", &path.to_string_lossy()),
+        query_pair("reason", reason)
+    );
+    navigate(app, library_url(&query));
+}
+
+/// A cloud gateway that would not start: same page as a broken folder, so the
+/// user can retry or pick another library.
+pub fn show_cloud_problem(app: &AppHandle, id: &str, reason: &str) {
+    backend::log_line(app, &format!("cloud library unavailable: {id} ({reason})"));
+    let label = find_cloud_library(app, id)
+        .map(|entry| entry.name)
+        .unwrap_or_else(|| id.to_string());
+    let query = format!(
+        "error=1&cloud=1&{}&{}",
+        query_pair("path", &label),
         query_pair("reason", reason)
     );
     navigate(app, library_url(&query));
@@ -552,20 +916,57 @@ fn candidate_valid(path: &Path, mode: LibraryMode) -> Result<(), String> {
     }
 }
 
+/// `path=…` (plus `cloud=1`) describing a library on the startup page.
+fn selection_query(app: &AppHandle, selection: &LibrarySelection) -> String {
+    match selection {
+        LibrarySelection::Local { path, .. } => query_pair("path", &path.to_string_lossy()),
+        LibrarySelection::Cloud(id) => {
+            let label = find_cloud_library(app, id)
+                .map(|entry| entry.name)
+                .unwrap_or_else(|| id.clone());
+            format!("cloud=1&{}", query_pair("path", &label))
+        }
+        LibrarySelection::ConnectCloud => "cloud=1".to_string(),
+    }
+}
+
+fn target_valid(app: &AppHandle, target: &LibrarySelection) -> Result<(), String> {
+    match target {
+        LibrarySelection::Local { path, mode } => candidate_valid(path, *mode),
+        LibrarySelection::Cloud(id) => find_cloud_library(app, id)
+            .map(|_| ())
+            .ok_or_else(|| "云端图库不在清单里。".to_string()),
+        LibrarySelection::ConnectCloud => Ok(()),
+    }
+}
+
+/// Whether a new backend that never became healthy should be replaced by the
+/// one that was running. Local to local keeps its problem page; any switch
+/// that involves the cloud goes back.
+fn revert_on_failed_start(
+    old: Option<&LibrarySelection>,
+    target: &LibrarySelection,
+    was_healthy: bool,
+) -> bool {
+    was_healthy && old.is_some_and(|old| old.is_cloud() || target.is_cloud())
+}
+
 /// Stop the current backend, validate the candidate, then write config and
 /// start the new backend. On validation failure the old library is restarted
 /// and its config is left untouched.
 pub fn apply_selection(app: &AppHandle, path: PathBuf, mode: LibraryMode) -> Result<(), String> {
-    let result = apply_selection_inner(app, path, mode);
+    apply_target(app, LibrarySelection::Local { path, mode })
+}
+
+pub fn apply_target(app: &AppHandle, target: LibrarySelection) -> Result<(), String> {
+    let result = apply_target_inner(app, target);
     finish_library_change(app);
+    // The menu's check marks follow whatever ended up open.
+    refresh_recent_menu(app);
     result
 }
 
-fn apply_selection_inner(
-    app: &AppHandle,
-    path: PathBuf,
-    mode: LibraryMode,
-) -> Result<(), String> {
+fn apply_target_inner(app: &AppHandle, target: LibrarySelection) -> Result<(), String> {
     let (old_library, config_path, was_healthy) = {
         let state = app.state::<BackendState>();
         let config = state
@@ -584,7 +985,7 @@ fn apply_selection_inner(
 
     backend::stop_for_library_change(app);
 
-    if let Err(reason) = candidate_valid(&path, mode) {
+    if let Err(reason) = target_valid(app, &target) {
         backend::log_line(app, &format!("library change rejected: {reason}"));
         if was_healthy {
             backend::restart_current_async(app);
@@ -596,7 +997,7 @@ fn apply_selection_inner(
     }
 
     if let Some(config_file) = &config_path {
-        if let Err(err) = write_config(config_file, &path) {
+        if let Err(err) = write_config_for_selection(config_file, &target) {
             if was_healthy {
                 backend::restart_current_async(app);
                 show_native_error(app, &format!("未更改图库：{err}"));
@@ -607,49 +1008,54 @@ fn apply_selection_inner(
         }
     }
 
-    {
-        let state = app.state::<BackendState>();
-        let mut config = state
-            .config
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        config.library = Some(LibrarySelection {
-            path: path.clone(),
-            mode,
-        });
-    }
+    set_selection(app, Some(target.clone()));
 
-    match backend::spawn(app) {
-        Ok(_) => {
-            backend::wait_until_healthy(app.clone());
-            Ok(())
-        }
-        Err(err) => {
-            if let Some(config_file) = &config_path {
-                if let Err(restore_err) = restore_config(config_file, old_config_bytes.as_deref()) {
-                    backend::log_line(
-                        app,
-                        &format!("failed to restore old config after spawn error: {restore_err}"),
-                    );
+    let restore_old = || {
+        if let Some(config_file) = &config_path {
+            // Nothing was written for a not-yet-connected gateway.
+            if target != LibrarySelection::ConnectCloud {
+                if let Err(err) = restore_config(config_file, old_config_bytes.as_deref()) {
+                    backend::log_line(app, &format!("failed to restore old config: {err}"));
                 }
             }
-            {
-                let state = app.state::<BackendState>();
-                let mut config = state
-                    .config
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
-                config.library = old_library;
-            }
-            if was_healthy {
-                backend::restart_current_async(app);
-                show_native_error(app, &format!("无法切换图库：{err}\n已继续使用原来的图库。"));
-            } else {
-                eval_notice(app, &err, "error");
-            }
-            Err(err)
         }
+        set_selection(app, old_library.clone());
+    };
+
+    let error = match backend::spawn(app) {
+        Ok(_) => match backend::await_healthy(app) {
+            Ok(()) | Err(StartFailure::Superseded) => return Ok(()),
+            Err(failure) => {
+                if !revert_on_failed_start(old_library.as_ref(), &target, was_healthy) {
+                    if target == LibrarySelection::ConnectCloud {
+                        backend::stop_for_library_change(app);
+                        set_selection(app, None);
+                        show_notice(app, "无法打开连接页，请查看日志。");
+                    } else {
+                        backend::report_start_failure(app, &failure);
+                    }
+                    return Err("新图库没有启动。".to_string());
+                }
+                backend::stop_for_library_change(app);
+                "新图库没有启动，详见日志。".to_string()
+            }
+        },
+        Err(err) => err,
+    };
+    restore_old();
+    if was_healthy {
+        backend::restart_current_async(app);
+        show_native_error(app, &format!("无法切换图库：{error}\n已继续使用原来的图库。"));
+    } else {
+        eval_notice(app, &error, "error");
     }
+    Err(error)
+}
+
+fn set_selection(app: &AppHandle, selection: Option<LibrarySelection>) {
+    let state = app.state::<BackendState>();
+    let mut config = state.config.write().unwrap_or_else(|p| p.into_inner());
+    config.library = selection;
 }
 
 #[cfg(debug_assertions)]
@@ -701,12 +1107,12 @@ pub fn navigate_auto_change(app: &AppHandle, mode: LibraryMode) {
             .config
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        config.library.as_ref().map(|lib| lib.path.clone())
+        config.library.clone()
     };
     let mut query = format!("change=1&auto={}", mode.as_str());
-    if let Some(path) = path {
+    if let Some(selection) = path {
         query.push('&');
-        query.push_str(&query_pair("path", &path.to_string_lossy()));
+        query.push_str(&selection_query(app, &selection));
     }
     navigate(app, library_url(&query));
 }
@@ -776,41 +1182,59 @@ pub fn retry_library(app: AppHandle) -> Result<(), String> {
             .unwrap_or_else(|p| p.into_inner());
         (config.config_path.clone(), config.library.clone())
     };
-    if let Some(library) = library {
+    let target = if let Some(library) = library {
         if backend::is_healthy(&app) {
             backend::navigate_to_app(&app);
             return Ok(());
         }
-        let handle = app.clone();
-        thread::spawn(move || {
-            if let Err(err) = apply_selection(&handle, library.path, LibraryMode::Existing) {
-                backend::log_line(&handle, &format!("library retry failed: {err}"));
+        match library {
+            LibrarySelection::Local { path, .. } => LibrarySelection::Local {
+                path,
+                mode: LibraryMode::Existing,
+            },
+            other => other,
+        }
+    } else {
+        let Some(config_file) = config_path else {
+            eval_notice(&app, "没有可重试的配置文件。", "error");
+            return Ok(());
+        };
+        match read_config(&config_file) {
+            Ok(Some(config)) => match selection_from_config(config) {
+                Some(target) => target,
+                None => {
+                    eval_notice(&app, "配置缺少图库信息。", "error");
+                    return Ok(());
+                }
+            },
+            Ok(None) => {
+                eval_notice(&app, "配置文件不存在。", "error");
+                return Ok(());
             }
-        });
-        return Ok(());
-    }
-    let Some(config_file) = config_path else {
-        eval_notice(&app, "没有可重试的配置文件。", "error");
-        return Ok(());
-    };
-    let path = match read_config(&config_file) {
-        Ok(Some(path)) => path,
-        Ok(None) => {
-            eval_notice(&app, "配置文件不存在。", "error");
-            return Ok(());
-        }
-        Err(err) => {
-            eval_notice(&app, &err, "error");
-            return Ok(());
+            Err(err) => {
+                eval_notice(&app, &err, "error");
+                return Ok(());
+            }
         }
     };
-    let handle = app.clone();
     thread::spawn(move || {
-        if let Err(err) = apply_selection(&handle, path, LibraryMode::Existing) {
-            backend::log_line(&handle, &format!("library retry failed: {err}"));
+        if let Err(err) = apply_target(&app, target) {
+            backend::log_line(&app, &format!("library retry failed: {err}"));
         }
     });
     Ok(())
+}
+
+/// `cloud` wins over `library` (D8: the latter is kept for older versions).
+fn selection_from_config(config: DesktopConfigData) -> Option<LibrarySelection> {
+    match (config.cloud, config.library) {
+        (Some(id), _) => Some(LibrarySelection::Cloud(id)),
+        (None, Some(path)) => Some(LibrarySelection::Local {
+            path,
+            mode: LibraryMode::Existing,
+        }),
+        (None, None) => None,
+    }
 }
 
 pub fn reveal_config(app: AppHandle) -> Result<(), String> {
@@ -912,10 +1336,9 @@ pub fn record_recent(app: &AppHandle, library: &Path) {
     refresh_recent_menu(app);
 }
 
+/// The open *local* library, if that is what is open.
 fn current_library(app: &AppHandle) -> Option<PathBuf> {
-    let state = app.state::<BackendState>();
-    let config = state.config.read().unwrap_or_else(|p| p.into_inner());
-    config.library.as_ref().map(|lib| lib.path.clone())
+    current_selection(app)?.local_path().map(Path::to_path_buf)
 }
 
 /// Rebuild App menu › 打开最近的图库 from ui.json. The current library is
@@ -961,13 +1384,52 @@ pub fn refresh_recent_menu(app: &AppHandle) {
             )?;
             submenu.append(&item)?;
         }
-        submenu.set_enabled(!recents.is_empty())?;
-        backend::log_line(app, &format!("recent menu: {} item(s)", recents.len()));
+        let clouds = cloud_libraries(app);
+        let open_cloud = current_selection(app);
+        let open_cloud = open_cloud.as_ref().and_then(LibrarySelection::cloud_id);
+        if !recents.is_empty() && !clouds.is_empty() {
+            submenu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        for entry in &clouds {
+            let is_current = open_cloud == Some(entry.id.as_str());
+            let label = format!("{}  —  {} (Cloud)", entry.name, url_host(&entry.url));
+            let item = CheckMenuItem::with_id(
+                app,
+                format!("{CLOUD_MENU_ID}/{}", entry.id),
+                label,
+                !is_current,
+                is_current,
+                None::<&str>,
+            )?;
+            submenu.append(&item)?;
+        }
+        submenu.set_enabled(!recents.is_empty() || !clouds.is_empty())?;
+        backend::log_line(
+            app,
+            &format!("recent menu: {} local, {} cloud", recents.len(), clouds.len()),
+        );
         Ok(())
     })();
     if let Err(err) = result {
         backend::log_line(app, &format!("recent menu refresh failed: {err}"));
     }
+}
+
+/// `cloud.json` is written by the backend, not the shell: rebuild the menu when
+/// it changes (a library added or removed in Settings).
+pub fn refresh_menu_if_cloud_changed(app: &AppHandle) {
+    static LAST: Mutex<Option<SystemTime>> = Mutex::new(None);
+    let modified = ui_store::cloud_path(app)
+        .and_then(|path| fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok());
+    {
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if *last == modified {
+            return;
+        }
+        *last = modified;
+    }
+    refresh_recent_menu(app);
 }
 
 /// Recent index from Settings, the menu, or the action URL: one switch at a time.
@@ -994,12 +1456,23 @@ pub fn list_recent(app: AppHandle) -> Vec<serde_json::Value> {
         .map(|(path, at)| {
             json!({
                 "path": path.to_string_lossy(),
+                "display": abbreviate_home(&path, env::var("HOME").ok().as_deref()),
                 "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 "opened_at": at,
                 "exists": path.join("app.db").is_file(),
             })
         })
         .collect()
+}
+
+fn abbreviate_home(path: &Path, home: Option<&str>) -> String {
+    if let Some(rest) = home
+        .filter(|home| !home.is_empty())
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
 
 /// A library path typed by the user (for people who don't know ⌘⇧G).
@@ -1173,13 +1646,171 @@ pub fn open_remote_request(app: &AppHandle, index: usize, path: String, by: Stri
 
 /// Show the switching page, then stop/validate/start off the UI thread.
 fn switch_to(app: AppHandle, path: PathBuf, mode: LibraryMode) {
-    let query = format!("switching=1&{}", query_pair("path", &path.to_string_lossy()));
+    switch_target(app, LibrarySelection::Local { path, mode });
+}
+
+fn switch_target(app: AppHandle, target: LibrarySelection) {
+    let query = format!("switching=1&{}", selection_query(&app, &target));
     navigate(&app, library_url(&query));
     thread::spawn(move || {
-        if let Err(err) = apply_selection(&app, path, mode) {
+        if let Err(err) = apply_target(&app, target) {
             backend::log_line(&app, &format!("library switch failed: {err}"));
         }
     });
+}
+
+/// Claim the one-switch-at-a-time flag; false when a switch is already running.
+fn begin_library_change(app: &AppHandle) -> bool {
+    let busy = app
+        .state::<BackendState>()
+        .library_change_pending
+        .swap(true, std::sync::atomic::Ordering::SeqCst);
+    if busy {
+        backend::log_line(app, "library change ignored: already in progress");
+    }
+    !busy
+}
+
+/// Switch to a cloud library listed in `cloud.json` (startup page, menu, and
+/// the action URL). The open one is only brought back to the front: the
+/// gateway reads the manifest and token on every request.
+pub fn open_cloud(app: AppHandle, id: String) -> Result<(), String> {
+    if !is_valid_library_id(&id) || find_cloud_library(&app, &id).is_none() {
+        return Err("清单里没有这个云端图库。".to_string());
+    }
+    if backend::is_healthy(&app)
+        && current_selection(&app).as_ref().and_then(LibrarySelection::cloud_id) == Some(&id)
+    {
+        finish_library_change(&app);
+        backend::navigate_to_app(&app);
+        return Ok(());
+    }
+    switch_target(app, LibrarySelection::Cloud(id));
+    Ok(())
+}
+
+fn open_cloud_guarded(app: &AppHandle, id: &str) {
+    if !begin_library_change(app) {
+        return;
+    }
+    if let Err(err) = open_cloud(app.clone(), id.to_string()) {
+        finish_library_change(app);
+        show_native_error(app, &err);
+    }
+}
+
+/// Open the connect page: on the running backend when there is one, otherwise
+/// behind a gateway that is not connected to anything yet.
+pub fn connect_cloud(app: AppHandle) -> Result<(), String> {
+    if backend::is_healthy(&app) {
+        finish_library_change(&app);
+        backend::navigate_to_path(&app, CONNECT_PATH);
+        return Ok(());
+    }
+    switch_target(app, LibrarySelection::ConnectCloud);
+    Ok(())
+}
+
+/// Stop the unconnected gateway and show the startup page again.
+fn leave_connect(app: &AppHandle) {
+    backend::stop_for_library_change(app);
+    set_selection(app, None);
+    finish_library_change(app);
+    navigate(app, library_url(""));
+}
+
+fn cancel_connect(app: &AppHandle) {
+    if current_selection(app) == Some(LibrarySelection::ConnectCloud) {
+        if !begin_library_change(app) {
+            return;
+        }
+        let handle = app.clone();
+        thread::spawn(move || leave_connect(&handle));
+        return;
+    }
+    // A connect page opened on a running library: just go back to the app.
+    let on_connect = app
+        .get_webview_window("main")
+        .and_then(|window| window.url().ok())
+        .is_some_and(|url| url.path() == CONNECT_PATH);
+    if on_connect && backend::is_healthy(app) {
+        backend::navigate_to_app(app);
+    }
+}
+
+/// Only an https origin from the manifest is ever handed to `open`.
+fn browser_url(raw: &str) -> Option<&str> {
+    let ok = raw.len() > "https://".len()
+        && raw.starts_with("https://")
+        && raw.chars().all(|c| !c.is_whitespace() && !c.is_control());
+    ok.then_some(raw)
+}
+
+fn open_cloud_web(app: &AppHandle) {
+    let Some(entry) = current_cloud(app) else {
+        backend::log_line(app, "open-cloud-web ignored: no cloud library open");
+        return;
+    };
+    let Some(url) = browser_url(&entry.url) else {
+        backend::log_line(app, "open-cloud-web ignored: address is not https");
+        return;
+    };
+    #[cfg(debug_assertions)]
+    if env::var("IMAGEN_DEV_REVEAL_DRY_RUN").ok().as_deref() == Some("1") {
+        backend::log_line(app, "open-cloud-web dry-run: skipped open");
+        return;
+    }
+    if let Err(err) = Command::new("open").arg(url).status() {
+        backend::log_line(app, &format!("open-cloud-web failed: {err}"));
+    }
+}
+
+/// For the startup page: cloud libraries with the host to show under the name.
+pub fn list_cloud(app: AppHandle) -> Vec<serde_json::Value> {
+    cloud_libraries(&app)
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "host": url_host(&entry.url),
+                "opened_at": entry.opened_at,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloudAction {
+    Open(String),
+    Connect,
+    CancelConnect,
+    OpenWeb,
+}
+
+/// The cloud actions. None carries an address or a token.
+fn cloud_action(url: &Url) -> Option<CloudAction> {
+    for (name, action) in [
+        (CONNECT_CLOUD_ACTION, CloudAction::Connect),
+        (CANCEL_CONNECT_ACTION, CloudAction::CancelConnect),
+        (OPEN_CLOUD_WEB_ACTION, CloudAction::OpenWeb),
+    ] {
+        if is_fixed_action(url, name) {
+            return Some(action);
+        }
+    }
+    if url.scheme() != ACTION_SCHEME
+        || url.host_str() != Some(OPEN_CLOUD_ACTION)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let id = url.path().strip_prefix('/')?;
+    is_valid_uuid(id).then(|| CloudAction::Open(id.to_string()))
 }
 
 /// Settings › Library › Open/Create: the native dialog opens over the running
@@ -1276,6 +1907,26 @@ pub fn handle_action_url(app: &AppHandle, url: &Url) {
             return;
         }
     }
+    if let Some(action) = cloud_action(url) {
+        backend::log_line(app, &format!("imagen action: {action:?}"));
+        match action {
+            CloudAction::Open(id) => open_cloud_guarded(app, &id),
+            CloudAction::Connect => {
+                if begin_library_change(app) {
+                    if let Err(err) = connect_cloud(app.clone()) {
+                        finish_library_change(app);
+                        show_native_error(app, &err);
+                    }
+                }
+            }
+            CloudAction::CancelConnect => cancel_connect(app),
+            CloudAction::OpenWeb => {
+                let handle = app.clone();
+                thread::spawn(move || open_cloud_web(&handle));
+            }
+        }
+        return;
+    }
     if let Some(raw) = open_path_param(url) {
         backend::log_line(app, "imagen action: open-path");
         open_path_from_settings(app, &raw);
@@ -1296,10 +1947,13 @@ pub fn reveal_library(app: &AppHandle) -> Result<(), String> {
             .config
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        config.library.as_ref().map(|lib| lib.path.clone())
+        config.library.clone()
     };
-    let Some(path) = path else {
-        return Err("尚未选择图库。".to_string());
+    let path = match path {
+        Some(LibrarySelection::Local { path, .. }) => path,
+        // Nothing on this Mac to show for a cloud library.
+        Some(_) => return Ok(()),
+        None => return Err("尚未选择图库。".to_string()),
     };
     backend::log_line(app, &format!("reveal library: open -R {}", path.display()));
     #[cfg(debug_assertions)]
@@ -1322,9 +1976,60 @@ pub fn reveal_library(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the open local library is being uploaded to the cloud right now.
+fn upload_running(app: &AppHandle) -> bool {
+    backend::http_json(backend::port(app), "GET", "/api/cloud-upload", None)
+        .is_some_and(|(status, body)| status == 200 && body["state"] == "running")
+}
+
+/// The app menu can leave a library without the page being asked, so the
+/// warning that the page shows is repeated natively here.
+fn unless_upload_interrupted(app: &AppHandle, then: impl FnOnce(&AppHandle) + Send + 'static) {
+    if !upload_running(app) {
+        then(app);
+        return;
+    }
+    let english = crate::tray::state(app).lang.as_deref() == Some("en");
+    let (title, message, go, cancel) = if english {
+        (
+            "Switch library",
+            "The upload will stop. You can continue it when you come back to this library.",
+            "Switch",
+            "Cancel",
+        )
+    } else {
+        ("切换图库", "上传会中断，回到这个库后可以继续。", "切换", "取消")
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+            go.to_string(),
+            cancel.to_string(),
+        ))
+        .show(move |ok| {
+            if ok {
+                then(&handle);
+            }
+        });
+}
+
 pub fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     if event.id() == CHANGE_LIBRARY_MENU_ID {
-        request_change_library(app);
+        unless_upload_interrupted(app, request_change_library);
+        return;
+    }
+    if let Some(id) = event
+        .id()
+        .as_ref()
+        .strip_prefix(CLOUD_MENU_ID)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        backend::log_line(app, &format!("menu: open-cloud {id}"));
+        open_cloud_guarded(app, id);
+        refresh_recent_menu(app);
         return;
     }
     if let Some(index) = event
@@ -1337,7 +2042,7 @@ pub fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
         backend::log_line(app, &format!("menu: open-recent {index}"));
         // A CheckMenuItem toggles itself on click; the rebuild after the
         // switch (or right now on refusal) puts the marks back.
-        open_recent_guarded(app, index);
+        unless_upload_interrupted(app, move |app| open_recent_guarded(app, index));
         refresh_recent_menu(app);
     }
 }
@@ -1373,6 +2078,193 @@ mod tests {
         assert!(typed_library_path("relative/dir").is_err());
         assert!(typed_library_path(&root.to_string_lossy()).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const ID: &str = "0f8b6c1e-2d3a-4b5c-9d7e-1a2b3c4d5e6f";
+
+    fn action(raw: &str) -> Option<CloudAction> {
+        cloud_action(&Url::parse(raw).unwrap())
+    }
+
+    #[test]
+    fn cloud_action_urls() {
+        assert_eq!(
+            action(&format!("imagen-action://open-cloud/{ID}")),
+            Some(CloudAction::Open(ID.to_string()))
+        );
+        assert_eq!(action("imagen-action://connect-cloud"), Some(CloudAction::Connect));
+        assert_eq!(
+            action("imagen-action://cancel-connect"),
+            Some(CloudAction::CancelConnect)
+        );
+        assert_eq!(action("imagen-action://open-cloud-web"), Some(CloudAction::OpenWeb));
+        for bad in [
+            "imagen-action://open-cloud".to_string(),
+            "imagen-action://open-cloud/".to_string(),
+            "imagen-action://open-cloud/abc".to_string(),
+            format!("imagen-action://open-cloud/{ID}/x"),
+            format!("imagen-action://open-cloud/{ID}?token=x"),
+            format!("imagen-action://open-cloud/{ID}#x"),
+            format!("imagen-action://user@open-cloud/{ID}"),
+            format!("imagen-action://open-cloud:1/{ID}"),
+            format!("https://open-cloud/{ID}"),
+            "imagen-action://connect-cloud?url=https://imagen.example.com".to_string(),
+            "imagen-action://connect-cloud/x".to_string(),
+            "imagen-action://open-cloud-web?u=https://imagen.example.com".to_string(),
+            "imagen-action://cancel-connect/x".to_string(),
+        ] {
+            assert_eq!(action(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_https_addresses_reach_the_browser() {
+        assert!(browser_url("https://imagen.example.com").is_some());
+        for bad in [
+            "",
+            "https://",
+            "http://imagen.example.com",
+            "file:///etc/hosts",
+            "-a Calculator",
+            "https://imagen.example.com x",
+        ] {
+            assert!(browser_url(bad).is_none(), "{bad}");
+        }
+        assert_eq!(url_host("https://imagen.example.com"), "imagen.example.com");
+        assert_eq!(url_host("http://localhost:47940"), "localhost:47940");
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("imagen-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn write(&self, name: &str, body: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, body).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What v0.3.6 reads: version 1 and an absolute `library` string.
+    fn legacy_library(path: &Path) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (value.get("version")?.as_u64()? == 1)
+            .then(|| value.get("library")?.as_str().map(str::to_string))
+            .flatten()
+    }
+
+    #[test]
+    fn old_config_still_reads() {
+        let dir = Scratch::new("config-old");
+        let path = dir.write("desktop.json", r#"{"version":1,"library":"/tmp/lib"}"#);
+        let config = read_config(&path).unwrap().unwrap();
+        assert_eq!(config.library, Some(PathBuf::from("/tmp/lib")));
+        assert_eq!(config.cloud, None);
+        assert_eq!(
+            selection_from_config(config),
+            Some(LibrarySelection::Local {
+                path: PathBuf::from("/tmp/lib"),
+                mode: LibraryMode::Existing
+            })
+        );
+    }
+
+    #[test]
+    fn cloud_config_keeps_the_local_library_for_older_versions() {
+        let dir = Scratch::new("config-cloud");
+        let path = dir.0.join("desktop.json");
+        write_config(&path, Path::new("/tmp/lib")).unwrap();
+        write_cloud_config(&path, ID).unwrap();
+        assert_eq!(legacy_library(&path).as_deref(), Some("/tmp/lib"));
+        let config = read_config(&path).unwrap().unwrap();
+        assert_eq!(
+            selection_from_config(config),
+            Some(LibrarySelection::Cloud(ID.to_string()))
+        );
+        // Back to local: the cloud field goes away.
+        write_config(&path, Path::new("/tmp/other")).unwrap();
+        let config = read_config(&path).unwrap().unwrap();
+        assert_eq!(config.cloud, None);
+        assert_eq!(config.library, Some(PathBuf::from("/tmp/other")));
+    }
+
+    #[test]
+    fn cloud_only_config_and_bad_values() {
+        let dir = Scratch::new("config-bad");
+        let path = dir.0.join("desktop.json");
+        write_cloud_config(&path, ID).unwrap();
+        let config = read_config(&path).unwrap().unwrap();
+        assert_eq!((config.library, config.cloud.as_deref()), (None, Some(ID)));
+        assert!(write_cloud_config(&path, "../x").is_err());
+        for bad in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"cloud":"../x"}"#,
+            r#"{"version":1,"cloud":7}"#,
+            r#"{"version":1,"library":"relative"}"#,
+            r#"{"version":2,"library":"/tmp/lib"}"#,
+        ] {
+            let path = dir.write("bad.json", bad);
+            assert!(read_config(&path).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cloud_manifest_is_read_defensively() {
+        let dir = Scratch::new("manifest");
+        assert!(read_cloud_libraries_from_path(&dir.0.join("none.json")).is_empty());
+        assert!(read_cloud_libraries_from_path(&dir.write("c.json", "not json")).is_empty());
+        let path = dir.write(
+            "cloud.json",
+            &format!(
+                r#"{{"version":1,"libraries":[
+                    {{"id":"{ID}","name":"Studio cloud","url":"https://imagen.example.com/",
+                      "opened_at":"1970-01-02T01:00:00+01:00"}},
+                    {{"id":"{ID}","url":"https://dup.example.com"}},
+                    {{"id":"../x","url":"https://bad.example.com"}},
+                    {{"id":"no-url"}}
+                ]}}"#
+            ),
+        );
+        assert_eq!(
+            read_cloud_libraries_from_path(&path),
+            vec![CloudLibraryEntry {
+                id: ID.to_string(),
+                name: "Studio cloud".to_string(),
+                url: "https://imagen.example.com".to_string(),
+                opened_at: 86_400,
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_cloud_switches_go_back() {
+        let local = LibrarySelection::Local {
+            path: PathBuf::from("/tmp/lib"),
+            mode: LibraryMode::Existing,
+        };
+        let cloud = LibrarySelection::Cloud(ID.to_string());
+        assert!(revert_on_failed_start(Some(&local), &cloud, true));
+        assert!(revert_on_failed_start(Some(&cloud), &local, true));
+        assert!(!revert_on_failed_start(Some(&local), &local, true));
+        assert!(!revert_on_failed_start(Some(&local), &cloud, false));
+        assert!(!revert_on_failed_start(None, &cloud, true));
+    }
+
+    #[test]
+    fn home_is_abbreviated() {
+        let path = Path::new("/Users/x/Pictures/Studio");
+        assert_eq!(abbreviate_home(path, Some("/Users/x")), "~/Pictures/Studio");
+        assert_eq!(abbreviate_home(path, Some("/Users/y")), "/Users/x/Pictures/Studio");
     }
 
     #[test]

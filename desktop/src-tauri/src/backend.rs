@@ -218,6 +218,16 @@ fn backend_command(app: &AppHandle) -> Result<Command, String> {
     }
 }
 
+fn describe(selection: &LibrarySelection) -> String {
+    match selection {
+        LibrarySelection::Local { path, mode } => {
+            format!("data_dir={} mode={}", path.display(), mode.as_str())
+        }
+        LibrarySelection::Cloud(id) => format!("mode=cloud cloud_id={id}"),
+        LibrarySelection::ConnectCloud => "mode=cloud unconnected".to_string(),
+    }
+}
+
 /// Start the backend if it is not already running. Returns its PID.
 pub fn spawn(app: &AppHandle) -> Result<u32, String> {
     let state = app.state::<BackendState>();
@@ -241,9 +251,29 @@ pub fn spawn(app: &AppHandle) -> Result<u32, String> {
     };
     let library = library.ok_or_else(|| "尚未选择图库".to_string())?;
     let mut cmd = backend_command(app)?;
-    cmd.env("IMAGEN_DATA_DIR", &library.path)
-        .env("IMAGEN_LIBRARY_MODE", library.mode.as_str())
-        .env("IMAGEN_PORT", config.port.to_string())
+    match &library {
+        LibrarySelection::Local { path, mode } => {
+            cmd.env("IMAGEN_DATA_DIR", path)
+                .env("IMAGEN_LIBRARY_MODE", mode.as_str())
+                .env_remove("IMAGEN_CLOUD_ID");
+        }
+        // The gateway has no library folder; without an id it only serves the
+        // connect page.
+        LibrarySelection::Cloud(id) => {
+            cmd.env_remove("IMAGEN_DATA_DIR")
+                .env("IMAGEN_LIBRARY_MODE", "cloud")
+                .env("IMAGEN_CLOUD_ID", id);
+        }
+        LibrarySelection::ConnectCloud => {
+            cmd.env_remove("IMAGEN_DATA_DIR")
+                .env("IMAGEN_LIBRARY_MODE", "cloud")
+                .env_remove("IMAGEN_CLOUD_ID");
+        }
+    }
+    // Plain-http cloud addresses exist for tests only.
+    #[cfg(not(debug_assertions))]
+    cmd.env_remove("IMAGEN_GATEWAY_ALLOW_HTTP");
+    cmd.env("IMAGEN_PORT", config.port.to_string())
         .env("IMAGEN_INSTANCE_TOKEN", &config.token)
         .env("IMAGEN_PARENT_WATCH", "1")
         .env("IMAGEN_LOG_DIR", &config.log_dir)
@@ -254,9 +284,22 @@ pub fn spawn(app: &AppHandle) -> Result<u32, String> {
     }
     // The backend owns remote.json (LAN access settings); it lives with the
     // desktop config, never inside the library.
-    if let Some(remote) = crate::ui_store::remote_path(app) {
-        cmd.env("IMAGEN_REMOTE_PATH", remote);
-    }
+    // A cloud library never starts the LAN listener, so the gateway does not
+    // get the file and it stays as the local library left it.
+    match crate::ui_store::remote_path(app) {
+        Some(remote) if !library.is_cloud() => cmd.env("IMAGEN_REMOTE_PATH", remote),
+        _ => cmd.env_remove("IMAGEN_REMOTE_PATH"),
+    };
+    // Cloud library list and media cache (the backend's; the shell only reads
+    // cloud.json). Both kinds of backend serve their management.
+    match crate::ui_store::cloud_path(app) {
+        Some(cloud) => cmd.env("IMAGEN_CLOUD_PATH", cloud),
+        None => cmd.env_remove("IMAGEN_CLOUD_PATH"),
+    };
+    match crate::ui_store::cache_dir(app) {
+        Some(cache) => cmd.env("IMAGEN_CACHE_DIR", cache),
+        None => cmd.env_remove("IMAGEN_CACHE_DIR"),
+    };
     // Also the backend's: secrets.json (Gemini API key, 0600) stays out of the
     // library so moving or backing it up never carries the key along.
     if let Some(secrets) = crate::ui_store::secrets_path(app) {
@@ -290,10 +333,9 @@ pub fn spawn(app: &AppHandle) -> Result<u32, String> {
     log_line(
         app,
         &format!(
-            "backend spawned pid={pid} port={} data_dir={} mode={} test_mode={}",
+            "backend spawned pid={pid} port={} {} test_mode={}",
             config.port,
-            library.path.display(),
-            library.mode.as_str(),
+            describe(&library),
             config.test_mode
         ),
     );
@@ -366,12 +408,81 @@ pub fn http_json_timeout(
     Some((status, value))
 }
 
+/// GET a binary body from the loopback backend (a cloud original through the
+/// gateway). Anything cut short is None.
+pub fn http_bytes(port: u16, path: &str, read_timeout: Duration) -> Option<(u16, Vec<u8>)> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(read_timeout)).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    parse_response(&raw)
+}
+
+/// Status and body of a complete HTTP/1.1 response framed by Content-Length or
+/// chunked encoding; an incomplete one is None.
+fn parse_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..split]).ok()?;
+    let mut rest = &raw[split + 4..];
+    let mut lines = head.lines();
+    let status = lines.next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+        .collect();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    if header("transfer-encoding") == Some("chunked") {
+        let mut body = Vec::new();
+        loop {
+            let end = rest.windows(2).position(|w| w == b"\r\n")?;
+            let size = std::str::from_utf8(&rest[..end]).ok()?;
+            let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+            rest = &rest[end + 2..];
+            if size == 0 {
+                return Some((status, body));
+            }
+            let chunk = rest.get(..size)?;
+            body.extend_from_slice(chunk);
+            rest = rest.get(size..)?.strip_prefix(b"\r\n")?;
+        }
+    }
+    let length = header("content-length")?.parse::<usize>().ok()?;
+    (rest.len() == length).then(|| (status, rest.to_vec()))
+}
+
 fn http_health(port: u16) -> Option<Value> {
     let (status, body) = http_json(port, "GET", "/api/health", None)?;
     (status == 200).then_some(body)
 }
 
+/// The app's start page; an unconnected gateway only has the connect page.
 pub fn navigate_to_app(app: &AppHandle) {
+    let unconnected =
+        library::current_selection(app) == Some(LibrarySelection::ConnectCloud);
+    #[allow(unused_mut)]
+    let mut path = if unconnected { library::CONNECT_PATH } else { "/" }.to_string();
+    #[cfg(debug_assertions)]
+    {
+        let raw = env::var("IMAGEN_DEV_START_PATH").unwrap_or_default();
+        let raw = raw.trim();
+        if !unconnected && !raw.is_empty() {
+            path = format!("/{}", raw.trim_start_matches('/'));
+        }
+    }
+    navigate_to_path(app, &path);
+}
+
+pub fn navigate_to_path(app: &AppHandle, path: &str) {
     let port = app
         .state::<BackendState>()
         .config
@@ -379,21 +490,6 @@ pub fn navigate_to_app(app: &AppHandle) {
         .unwrap_or_else(|p| p.into_inner())
         .port;
     if let Some(window) = app.get_webview_window("main") {
-        #[cfg(debug_assertions)]
-        let path = {
-            let raw = env::var("IMAGEN_DEV_START_PATH").unwrap_or_default();
-            let raw = raw.trim();
-            if raw.is_empty() {
-                "/".to_string()
-            } else if raw.starts_with('/') {
-                raw.to_string()
-            } else {
-                format!("/{raw}")
-            }
-        };
-        #[cfg(not(debug_assertions))]
-        let path = "/".to_string();
-
         // A versioned URL keeps the webview's HTTP cache from serving an
         // `index.html` left over from a previous release. (The backend also
         // marks HTML `no-store`; this covers caches primed before that fix
@@ -467,9 +563,23 @@ pub fn show_error(app: &AppHandle, message: &str) {
         .show(|_| {});
 }
 
+/// Why a freshly spawned backend did not become healthy.
+pub enum StartFailure {
+    Exited(ExitStatus),
+    Timeout,
+    /// Stopped or replaced while we were waiting; nothing to report.
+    Superseded,
+}
+
 /// Poll `/api/health` until the token matches, then navigate to the UI.
 pub fn wait_until_healthy(app: AppHandle) {
-    let (port, token, generation, started, log_path, library_path) = {
+    if let Err(failure) = await_healthy(&app) {
+        report_start_failure(&app, &failure);
+    }
+}
+
+pub fn await_healthy(app: &AppHandle) -> Result<(), StartFailure> {
+    let (port, token, generation, started, selection) = {
         let state = app.state::<BackendState>();
         let started = *state.started.lock().unwrap_or_else(|p| p.into_inner());
         let config = state.config.read().unwrap_or_else(|p| p.into_inner());
@@ -478,8 +588,7 @@ pub fn wait_until_healthy(app: AppHandle) {
             config.token.clone(),
             state.generation.load(Ordering::SeqCst),
             started.unwrap_or_else(Instant::now),
-            config.backend_log.display().to_string(),
-            config.library.as_ref().map(|lib| lib.path.clone()),
+            config.library.clone(),
         )
     };
 
@@ -490,15 +599,15 @@ pub fn wait_until_healthy(app: AppHandle) {
             if state.exiting.load(Ordering::SeqCst)
                 || state.generation.load(Ordering::SeqCst) != generation
             {
-                return;
+                return Err(StartFailure::Superseded);
             }
         }
 
-        if let Some(status) = child_status(&app) {
-            if !app.state::<BackendState>().expected_exit.load(Ordering::SeqCst) {
-                show_backend_exit(&app, status, library_path.as_deref(), &log_path);
+        if let Some(status) = child_status(app) {
+            if app.state::<BackendState>().expected_exit.load(Ordering::SeqCst) {
+                return Err(StartFailure::Superseded);
             }
-            return;
+            return Err(StartFailure::Exited(status));
         }
 
         if let Some(body) = http_health(port) {
@@ -510,39 +619,57 @@ pub fn wait_until_healthy(app: AppHandle) {
                     .store(true, Ordering::SeqCst);
                 let elapsed = started.elapsed().as_millis();
                 log_line(
-                    &app,
+                    app,
                     &format!("health ok in {elapsed} ms; navigating to 127.0.0.1:{port}"),
                 );
-                navigate_to_app(&app);
-                if let Some(path) = library_path.as_deref() {
-                    library::record_recent(&app, path);
+                navigate_to_app(app);
+                match selection.as_ref().and_then(LibrarySelection::local_path) {
+                    Some(path) => library::record_recent(app, path),
+                    None => library::refresh_recent_menu(app),
                 }
-                library::maybe_auto_change(&app);
-                crate::tray::refresh_now(&app);
+                library::maybe_auto_change(app);
+                crate::tray::refresh_now(app);
                 spawn_monitor(app.clone());
-                return;
+                return Ok(());
             }
         }
 
         if Instant::now() >= deadline {
-            break;
+            return Err(StartFailure::Timeout);
         }
         thread::sleep(HEALTH_POLL);
     }
+}
 
-    if let Some(path) = library_path.as_deref() {
-        library::show_problem(
-            &app,
-            path,
-            &format!("20 秒内未通过健康检查；端口 {port} 可能被占用，或后端启动失败。日志：{log_path}"),
-        );
-    } else {
-        show_error(
-            &app,
-            &format!(
-                "20 秒内未通过健康检查：端口 {port} 可能被其他进程占用，或后端启动失败。\n日志：{log_path}"
-            ),
-        );
+pub fn report_start_failure(app: &AppHandle, failure: &StartFailure) {
+    let (port, log_path, selection) = {
+        let state = app.state::<BackendState>();
+        let config = state.config.read().unwrap_or_else(|p| p.into_inner());
+        (
+            config.port,
+            config.backend_log.display().to_string(),
+            config.library.clone(),
+        )
+    };
+    match failure {
+        StartFailure::Superseded => {}
+        StartFailure::Exited(status) => {
+            show_backend_exit(app, *status, selection.as_ref(), &log_path);
+        }
+        StartFailure::Timeout => {
+            let reason = format!(
+                "20 秒内未通过健康检查；端口 {port} 可能被占用，或后端启动失败。日志：{log_path}"
+            );
+            match &selection {
+                Some(LibrarySelection::Local { path, .. }) => {
+                    library::show_problem(app, path, &reason);
+                }
+                Some(LibrarySelection::Cloud(id)) => {
+                    library::show_cloud_problem(app, id, &reason);
+                }
+                _ => show_error(app, &reason),
+            }
+        }
     }
 }
 
@@ -574,10 +701,11 @@ fn backend_failure_reason(app: &AppHandle) -> String {
 fn show_backend_exit(
     app: &AppHandle,
     status: ExitStatus,
-    library_path: Option<&std::path::Path>,
+    selection: Option<&LibrarySelection>,
     log_path: &str,
 ) {
-    match (status.code(), library_path) {
+    let local = selection.and_then(LibrarySelection::local_path);
+    match (status.code(), local) {
         (Some(3), Some(path)) => {
             let reason = backend_failure_reason(app);
             log_line(app, &format!("library validation failed: {reason}"));
@@ -588,7 +716,13 @@ fn show_backend_exit(
             log_line(app, reason);
             library::show_problem(app, path, reason);
         }
-        _ => show_error(app, &format!("后端已退出（{status}）。\n日志：{log_path}")),
+        _ => match selection {
+            Some(LibrarySelection::Cloud(id)) => {
+                let reason = format!("后端已退出（{status}）。日志：{log_path}");
+                library::show_cloud_problem(app, id, &reason);
+            }
+            _ => show_error(app, &format!("后端已退出（{status}）。\n日志：{log_path}")),
+        },
     }
 }
 
@@ -607,20 +741,15 @@ fn spawn_monitor(app: AppHandle) {
                 break;
             }
             if let Some(status) = child_status(&app) {
-                if !app
-                    .state::<BackendState>()
-                    .expected_exit
-                    .load(Ordering::SeqCst)
-                {
+                let state = app.state::<BackendState>();
+                // A backend that dies before its first health check is the
+                // health wait's to report (it may fall back to the old one).
+                if !state.healthy.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if !state.expected_exit.load(Ordering::SeqCst) {
                     log_line(&app, &format!("后端已退出（{status}）"));
-                    let library_path = app
-                        .state::<BackendState>()
-                        .config
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .library
-                        .as_ref()
-                        .map(|lib| lib.path.clone());
+                    let selection = library::current_selection(&app);
                     let log_path = app
                         .state::<BackendState>()
                         .config
@@ -629,7 +758,7 @@ fn spawn_monitor(app: AppHandle) {
                         .backend_log
                         .display()
                         .to_string();
-                    show_backend_exit(&app, status, library_path.as_deref(), &log_path);
+                    show_backend_exit(&app, status, selection.as_ref(), &log_path);
                     break;
                 }
             }
@@ -691,13 +820,15 @@ pub fn port(app: &AppHandle) -> u16 {
         .port
 }
 
+/// A local or cloud library is selected (the connect page is neither).
 pub fn has_library(app: &AppHandle) -> bool {
     app.state::<BackendState>()
         .config
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .library
-        .is_some()
+        .as_ref()
+        .is_some_and(LibrarySelection::is_active_library)
 }
 
 pub fn test_mode(app: &AppHandle) -> bool {
@@ -798,4 +929,23 @@ pub fn navigation_allowed(url: &Url, port: u16) -> bool {
         return true;
     }
     url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_responses_are_accepted() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+        assert_eq!(parse_response(ok), Some((200, b"abc".to_vec())));
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc";
+        assert_eq!(parse_response(short), None);
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked), Some((200, b"abc".to_vec())));
+        assert_eq!(parse_response(&chunked[..chunked.len() - 7]), None);
+        let unframed = b"HTTP/1.1 200 OK\r\n\r\nabc";
+        assert_eq!(parse_response(unframed), None);
+    }
 }

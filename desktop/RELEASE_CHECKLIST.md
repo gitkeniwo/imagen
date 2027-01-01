@@ -63,3 +63,45 @@ the DMG build (or `desktop/build.sh` app), with a test library:
       (no Dock icon); reopening from the menu bar brings it back.
 - [ ] With a generation running, **hold ⌘Q**: the HUD appears and the app
       quits only after holding; a short press does not quit.
+
+## 4. Manual pass with a cloud library (built app)
+
+Needs a test cloud server (never a production library) and an access token for
+it.
+
+- [ ] **Connect**: from the startup page and from Settings › Library, connect to
+      the test server; "Cancel" on the startup form returns to the startup page.
+- [ ] **Switch**: with a generation running in a local library, open the cloud
+      library: the confirmation names the running count, and afterwards the app
+      shows the cloud library. Switch back: no generation on the server stops,
+      and Remote access returns to how it was.
+- [ ] **Copy image** on a cloud image (library and viewer): paste into Preview;
+      it is the full-resolution original in its own format.
+- [ ] **Download** on a cloud image saves the original to `~/Downloads`.
+- [ ] **⌘W** with a cloud generation running hides the window; reopening shows
+      the finished result.
+- [ ] **Offline start**: quit, turn the network off, start the app: "Can’t
+      reach …" with a countdown; "Open another library…" goes to the startup
+      page. Turn the network on: the library opens by itself.
+- [ ] **Open in browser / Manage in browser** opens the server's address in the
+      system browser.
+- [ ] **Cached images**: clear the cache, then reopen an image; it downloads
+      again.
+- [ ] **Upload to cloud** (a synthetic local library, Settings › Storage): no
+      entry without a saved cloud library; the first upload shows the counts and
+      ends with "Upload finished"; right after, the row says "Up to date".
+- [ ] **Upload new items**: add images locally; only they are counted. While it
+      runs, close Settings and reopen: progress is still there. Cancel once,
+      then upload again.
+- [ ] **Upload interrupted**: quit the app during an upload; reopen: the row
+      offers "Continue…" and finishing it leaves no duplicates in the cloud.
+- [ ] **Upload append-only**: edit and delete an uploaded item locally, upload
+      again: the cloud copy is unchanged.
+- [ ] **Leave during an upload**: pick another library from the app menu's
+      recent list and with "change library": a native warning says the upload
+      will stop; Cancel keeps uploading.
+- [ ] **One source per cloud library**: a second local library is refused and
+      names the linked one; "Link this library instead" asks again and deletes
+      nothing. A linked library moved to another folder is still accepted.
+- [ ] **iCloud Drive library**: Settings › Library warns against opening it on
+      two Macs; with an original not downloaded the upload skips it and says so.

@@ -71,6 +71,7 @@ backend/*.spec
 # Playwright UI checks
 e2e/node_modules/
 e2e/.run/
+e2e/.cloud-screenshots/
 e2e/test-results/
 e2e/playwright-report/
 e2e/.release-check/

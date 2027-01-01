@@ -21,6 +21,7 @@ import { pressable } from "../a11y";
 import { copyText } from "../clipboard";
 import appIcon from "../assets/app-icon.png";
 import SearchBox from "../components/SearchBox";
+import CloudIndicator from "../components/CloudIndicator";
 import { RemoteChip } from "../components/RemoteIndicator";
 import { Collage, SeriesDot, StatusStrip, successRate, sumStats } from "../components/SeriesBits";
 import { ImportFromTagDialog, MoveToThemeDialog, SeriesEditDialog } from "../components/SeriesDialogs";
@@ -116,7 +117,8 @@ export default function Series({
   const { t, lang } = useI18n();
   const toast = useToast();
   const askConfirm = useConfirm();
-  const { remote } = useRemote();
+  const { remote, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
   const store = useSeries();
   const { open: openContextMenu } = useContextMenu();
   const [view, setView] = useState<View>(initialView);
@@ -526,7 +528,7 @@ export default function Series({
         <div className="phone-head">
           <img className="phone-logo" src={appIcon} alt="" />
           <h1>{t("tab_series")}</h1>
-          {remote && <RemoteChip />}
+          {isCloud ? <CloudIndicator /> : remote ? <RemoteChip /> : null}
           <Menu
             items={[
               { label: t("series_new_series"), icon: "add", onSelect: () => setDialog({ kind: "new-series", theme: null }) },

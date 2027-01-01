@@ -4,14 +4,20 @@ import json
 import logging
 import threading
 import time
+import weakref
+from collections import deque
+from dataclasses import dataclass
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import provider_config, providers, remote, storage, tagging
+from ..blobstore import BlobNotFound, BlobUnavailable, get_blob_store
+from ..cloud_config import is_cloud_mode
 from ..db import SERIES_POS_STEP, get_conn, now_timestamp
 from ..models import GenerateRequest
 from ..remote_gate import is_lan
+from . import limits as limits_route
 from .series import require_leaf
 
 router = APIRouter(prefix="/api", tags=["generate"])
@@ -95,6 +101,88 @@ def _bump() -> None:
     _REVISION["v"] += 1
 
 
+CLOUD_CONCURRENCY = limits_route.CLOUD_CONCURRENCY
+CLOUD_MAX_UNFINISHED = 20
+
+
+@dataclass
+class _CloudWaiter:
+    cid: str | None
+    future: asyncio.Future
+    cancelled: bool = False
+    granted: bool = False
+
+
+_cloud_running = 0
+_cloud_waiters: deque[_CloudWaiter] = deque()
+_cloud_admit_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = weakref.WeakKeyDictionary()
+
+
+def _get_cloud_admit_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _cloud_admit_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _cloud_admit_locks[loop] = lock
+    return lock
+
+
+def cloud_queue_counts() -> tuple[int, int]:
+    """Return ``(running, waiting)`` counts for active cloud generation tasks."""
+    return _cloud_running, len(_cloud_waiters)
+
+
+def _remove_cloud_waiter(target: _CloudWaiter) -> None:
+    if not _cloud_waiters:
+        return
+    kept = deque(w for w in _cloud_waiters if w is not target)
+    if len(kept) != len(_cloud_waiters):
+        _cloud_waiters.clear()
+        _cloud_waiters.extend(kept)
+
+
+def _cancel_cloud_waiter(cid: str) -> None:
+    """Wake and remove any waiting cloud task matching ``cid`` immediately."""
+    if not _cloud_waiters:
+        return
+    kept: deque[_CloudWaiter] = deque()
+    changed = False
+    for waiter in _cloud_waiters:
+        if waiter.cid == cid:
+            waiter.cancelled = True
+            loop = waiter.future.get_loop()
+            if not waiter.future.done() and not loop.is_closed():
+                waiter.future.set_result(False)
+            changed = True
+        else:
+            kept.append(waiter)
+    if changed:
+        _cloud_waiters.clear()
+        _cloud_waiters.extend(kept)
+
+
+def _release_cloud_slot() -> None:
+    """Release one cloud concurrency slot and wake the oldest waiter in FIFO order."""
+    global _cloud_running
+    _cloud_running = max(0, _cloud_running - 1)
+    while _cloud_waiters and _cloud_running < CLOUD_CONCURRENCY:
+        waiter = _cloud_waiters.popleft()
+        loop = waiter.future.get_loop()
+        if loop.is_closed():
+            continue
+        if waiter.cancelled or waiter.future.done() or _is_cancelled(waiter.cid):
+            waiter.cancelled = True
+            if not waiter.future.done():
+                waiter.future.set_result(False)
+            continue
+        _cloud_running += 1
+        waiter.granted = True
+        waiter.future.set_result(True)
+        break
+
+
 def _purge_detached(now: float) -> None:
     for key in [k for k, d in DETACHED.items()
                 if d["done_at"] is not None and now - d["done_at"] > RESULT_TTL_S]:
@@ -140,13 +228,14 @@ async def generate_wait(ids: str = "", since: int = -1, timeout: float = WAIT_TI
 
 
 @router.post("/generate/cancel/{cid}")
-def cancel_generate(cid: str):
-    """Signal a running generation to stop retrying (cooperative cancel)."""
+async def cancel_generate(cid: str):
+    """Signal a running or waiting generation to stop (cooperative cancel)."""
     now = time.monotonic()
     with _CANCEL_LOCK:
         for stale in [key for key, at in CANCELLED.items() if now - at > CANCEL_GRACE_S]:
             CANCELLED.pop(stale, None)
         CANCELLED[cid] = now
+    _cancel_cloud_waiter(cid)
     return {"ok": True}
 
 
@@ -198,6 +287,17 @@ def _payload(
     }
 
 
+def _error_message(
+    cloud: bool, log_msg: str, gen_id: int, prefix: str, exc: Exception
+) -> str:
+    """Log an exception and format the client message without leaking details in cloud."""
+    if cloud:
+        logger.error("%s (gen_id=%s): %s", log_msg, gen_id, type(exc).__name__)
+        return f"{prefix}."
+    logger.exception("%s (gen_id=%s)", log_msg, gen_id)
+    return f"{prefix}: {exc}"
+
+
 @router.post("/generate")
 async def generate(body: GenerateRequest, request: Request):
     """Run one generation and stream its result.
@@ -236,12 +336,13 @@ async def generate(body: GenerateRequest, request: Request):
             input_rows.append(row)
 
     def _read_inputs() -> list[providers.InputImage]:
-        return [
-            providers.InputImage(data=storage.file_on_disk(r).read_bytes(), mime=r["mime"])
-            for r in input_rows
-        ]
-
-    input_images = await asyncio.to_thread(_read_inputs)
+        store = get_blob_store()
+        out: list[providers.InputImage] = []
+        for r in input_rows:
+            key = storage.blob_key_for(r["file_path"])
+            with store.open(key) as reader:
+                out.append(providers.InputImage(data=reader.read(), mime=r["mime"]))
+        return out
 
     # Persist a History placeholder only once the request is ready to be sent.
     # Pending client-side queue items never reach this endpoint, so they remain
@@ -273,7 +374,68 @@ async def generate(body: GenerateRequest, request: Request):
                 )
             return gen_id
 
-    gen_id = await asyncio.to_thread(_create_running)
+    cloud = is_cloud_mode()
+    cid = body.clientTaskId
+    detach = body.detach
+    input_images: list[providers.InputImage] | None = None
+    usage_day: str | None = None
+    has_slot = False
+    waiter: _CloudWaiter | None = None
+
+    if not cloud:
+        try:
+            input_images = await asyncio.to_thread(_read_inputs)
+        except BlobNotFound:
+            raise HTTPException(status_code=404, detail="Input image file missing")
+        except BlobUnavailable:
+            raise HTTPException(status_code=503, detail="storage_unavailable")
+        gen_id = await asyncio.to_thread(_create_running)
+    else:
+        async with _get_cloud_admit_lock():
+            if detach:
+                prev = DETACHED.get(cid)
+                if prev is not None and prev["result"] is None:
+                    raise HTTPException(status_code=409, detail="clientTaskId is still running")
+            running_cnt, waiting_cnt = cloud_queue_counts()
+            if running_cnt + waiting_cnt >= CLOUD_MAX_UNFINISHED:
+                return JSONResponse({"detail": "queue_full"}, status_code=429)
+
+            allowed, used, limit, resets_at, usage_day = await asyncio.to_thread(
+                limits_route.consume_daily_limit
+            )
+            if not allowed:
+                return JSONResponse(
+                    {
+                        "detail": "daily_limit",
+                        "used": used,
+                        "limit": limit,
+                        "resets_at": resets_at,
+                    },
+                    status_code=429,
+                )
+
+            try:
+                gen_id = await asyncio.to_thread(_create_running)
+            except BaseException:
+                await asyncio.to_thread(limits_route.refund_daily_limit, usage_day)
+                raise
+
+            global _cloud_running
+            if _cloud_running < CLOUD_CONCURRENCY and not _cloud_waiters:
+                _cloud_running += 1
+                has_slot = True
+            else:
+                waiter = _CloudWaiter(
+                    cid=cid,
+                    future=asyncio.get_running_loop().create_future(),
+                )
+                _cloud_waiters.append(waiter)
+                if cid:
+                    PROGRESS[cid] = {"phase": "waiting"}
+                    _bump()
+
+            if detach:
+                DETACHED[cid] = {"seen": time.monotonic(), "result": None, "done_at": None}
 
     # Cooperative cancel: stop signal comes from POST /generate/cancel/{cid}
     # (CANCELLED) — the request stays open so we can return the true result.
@@ -283,14 +445,16 @@ async def generate(body: GenerateRequest, request: Request):
     # finishes the current in-flight attempt (keeping a completed/billable
     # result) but skips all further retries. The work task is NEVER cancelled
     # on disconnect — it must run to completion so the history row is honest.
-    cid = body.clientTaskId
-    detach = body.detach
     disconnected = {"v": False}
     attempts_seen = 0
     # iPad Safari drops long connections when the tab goes to the background;
     # that must not stop the retries. LAN requests only cancel explicitly.
-    lan = is_lan(request.scope)
-    owner = remote.session_started(request.scope["state"].get("remote_session")) if lan else None
+    lan = False if cloud else is_lan(request.scope)
+    owner = (
+        remote.session_started(request.scope["state"].get("remote_session"))
+        if (lan and not cloud)
+        else None
+    )
 
     def on_event(ev: dict) -> None:
         nonlocal attempts_seen
@@ -305,6 +469,9 @@ async def generate(body: GenerateRequest, request: Request):
             attempts_seen = max(attempts_seen, sent_attempt)
 
     def _should_abort() -> bool:
+        # Cloud tasks never time out on disconnect or missed wait polls.
+        if cloud:
+            return _is_cancelled(cid)
         # A detached loopback task whose waiter went away counts as a
         # disconnect (sticky, like the stream's flag).
         if detach and not lan and not disconnected["v"]:
@@ -324,26 +491,34 @@ async def generate(body: GenerateRequest, request: Request):
     ) -> tuple[str, str | None, dict | None, dict | None]:
         status, message = result.status, result.message
         output_image = None
-        with get_conn() as conn:
-            if explicitly_cancelled and result.status != "success":
-                status = "aborted"
-                message = "User cancelled."
-            elif result.status == "aborted":
+        if explicitly_cancelled and result.status != "success":
+            status = "aborted"
+            message = "User cancelled."
+        elif result.status == "aborted":
+            status = "error"
+            message = "Client disconnected before a response was stored."
+        if result.status == "success":
+            try:
+                ext = "jpg" if (result.image_mime or "").endswith("jpeg") else "png"
+                output_image = storage.store_image(
+                    result.image_bytes,
+                    f"gen-{_now()}.{ext}",
+                    result.image_mime or "image/png",
+                    source="generated",
+                )
+            except Exception as e:  # noqa: BLE001
+                # The (billable) call succeeded but we couldn't keep the
+                # bytes — still record the generation so history is honest.
                 status = "error"
-                message = "Client disconnected before a response was stored."
-            if result.status == "success":
-                try:
-                    ext = "jpg" if (result.image_mime or "").endswith("jpeg") else "png"
-                    output_image = storage.store_image(
-                        conn, result.image_bytes, f"gen-{_now()}.{ext}",
-                        result.image_mime or "image/png", source="generated",
-                    )
-                except Exception as e:  # noqa: BLE001
-                    # The (billable) call succeeded but we couldn't keep the
-                    # bytes — still record the generation so history is honest.
-                    status = "error"
-                    message = f"Image generated but could not be stored: {e}"
+                message = _error_message(
+                    cloud,
+                    "failed to store generated image",
+                    gen_id,
+                    "Image generated but could not be stored",
+                    e,
+                )
 
+        with get_conn() as conn:
             conn.execute(
                 """UPDATE generations
                    SET status = ?, error_message = ?, raw_finish = ?, output_image_id = ?,
@@ -368,32 +543,89 @@ async def generate(body: GenerateRequest, request: Request):
         return status, message, generation, output_image
 
     async def _run_generation() -> dict:
-        """Detached worker: call the provider, persist the row, return the payload.
+        """Detached worker: acquire cloud slot if needed, call provider, persist row.
 
         Runs in its own task so a client disconnect (which cancels the response
         generator) does not cancel the generation. Never raises: any crash is
         turned into a valid `status="error"` payload so the stream can always
         finish with parseable JSON.
         """
+        nonlocal has_slot, input_images
+        if cloud and not has_slot:
+            assert waiter is not None
+            if waiter.granted:
+                acquired = True
+            elif waiter.cancelled or _is_cancelled(cid):
+                _remove_cloud_waiter(waiter)
+                acquired = waiter.granted
+            else:
+                acquired = await waiter.future
+                if waiter.granted:
+                    acquired = True
+            if not acquired:
+                if usage_day is not None:
+                    await asyncio.to_thread(limits_route.refund_daily_limit, usage_day)
+                _, _, generation, _ = await asyncio.to_thread(
+                    _persist,
+                    providers.GenResult(status="aborted"),
+                    True,
+                    0,
+                    0,
+                )
+                return _payload(
+                    "aborted", "User cancelled.", None, generation, None, ordered_ids
+                )
+            has_slot = True
+            if cid and PROGRESS.get(cid, {}).get("phase") == "waiting":
+                PROGRESS.pop(cid, None)
+                _bump()
+
         started = time.monotonic()
-        try:
-            result = await provider.generate(
-                model=spec,
-                prompt=body.prompt,
-                aspect_ratio=body.aspectRatio,
-                resolution=resolution,
-                images=input_images,
-                output_mime=body.outputFormat,
-                on_event=on_event,
-                should_abort=_should_abort,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — last-resort guard for the row
-            logger.exception("generation task crashed (gen_id=%s)", gen_id)
-            result = providers.GenResult(
-                status="error", message=f"Unexpected backend error: {exc}"
-            )
+        result: providers.GenResult | None = None
+        if cloud:
+            if _is_cancelled(cid):
+                result = providers.GenResult(status="aborted")
+            else:
+                try:
+                    input_images = await asyncio.to_thread(_read_inputs)
+                except BlobNotFound:
+                    result = providers.GenResult(
+                        status="error",
+                        message="Input image file missing",
+                        raw_finish="INPUT_MISSING",
+                    )
+                except BlobUnavailable:
+                    result = providers.GenResult(
+                        status="error",
+                        message="storage_unavailable",
+                        raw_finish="STORAGE_UNAVAILABLE",
+                    )
+
+        if result is None:
+            try:
+                result = await provider.generate(
+                    model=spec,
+                    prompt=body.prompt,
+                    aspect_ratio=body.aspectRatio,
+                    resolution=resolution,
+                    images=input_images or [],
+                    output_mime=body.outputFormat,
+                    on_event=on_event,
+                    should_abort=_should_abort,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — last-resort guard for the row
+                result = providers.GenResult(
+                    status="error",
+                    message=_error_message(
+                        cloud,
+                        "generation task crashed",
+                        gen_id,
+                        "Unexpected backend error",
+                        exc,
+                    ),
+                )
         duration_ms = max(0, round((time.monotonic() - started) * 1000))
 
         explicitly_cancelled = _is_cancelled(cid)
@@ -404,8 +636,10 @@ async def generate(body: GenerateRequest, request: Request):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.exception("failed to persist generation (gen_id=%s)", gen_id)
-            status, message, output_image = "error", f"Failed to store result: {exc}", None
+            message = _error_message(
+                cloud, "failed to persist generation", gen_id, "Failed to store result", exc
+            )
+            status, output_image = "error", None
             try:
                 with get_conn() as conn:
                     conn.execute(
@@ -431,12 +665,20 @@ async def generate(body: GenerateRequest, request: Request):
     async def _run() -> dict:
         """Own the lifecycle sets: they must clear even if the response was
         cancelled and nobody is left to read the payload."""
+        released = False
         try:
             return await _run_generation()
         finally:
-            remote.generation_finished()
-            if owner is not None:
-                remote.session_finished(owner)
+            if cloud:
+                if not released and (has_slot or (waiter is not None and waiter.granted)):
+                    released = True
+                    _release_cloud_slot()
+                elif waiter is not None:
+                    _remove_cloud_waiter(waiter)
+            else:
+                remote.generation_finished()
+                if owner is not None:
+                    remote.session_finished(owner)
             if cid:
                 PROGRESS.pop(cid, None)
                 _clear_cancelled(cid)
@@ -449,17 +691,18 @@ async def generate(body: GenerateRequest, request: Request):
         try:
             return task.result()
         except Exception as exc:  # noqa: BLE001
-            logger.exception("generation task raised (gen_id=%s)", gen_id)
-            return _payload(
-                "error", f"Unexpected backend error: {exc}", None, None, None, ordered_ids
+            msg = _error_message(
+                cloud, "generation task raised", gen_id, "Unexpected backend error", exc
             )
+            return _payload("error", msg, None, None, None, ordered_ids)
 
     # Counted only here: every earlier return is a 4xx validation failure that
     # never reaches Vertex. Paired with generation_finished() in _run's finally,
     # so success, error, block and cancel all decrement exactly once.
-    if detach:
-        DETACHED[cid] = {"seen": time.monotonic(), "result": None, "done_at": None}
-    remote.generation_started()
+    if not cloud:
+        if detach:
+            DETACHED[cid] = {"seen": time.monotonic(), "result": None, "done_at": None}
+        remote.generation_started()
     task = asyncio.create_task(_run())
     _ACTIVE_TASKS.add(task)
     task.add_done_callback(_ACTIVE_TASKS.discard)
@@ -488,7 +731,7 @@ async def generate(body: GenerateRequest, request: Request):
             # the disconnect here (request.is_disconnected() is unreliable once
             # the response has started) and let the work task stop cooperatively
             # at its next retry boundary. The task itself is left running.
-            if not lan:
+            if not lan and not cloud:
                 disconnected["v"] = True
             raise
 

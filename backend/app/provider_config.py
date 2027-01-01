@@ -10,15 +10,16 @@ in order:
 Docker server mode (IMAGEN_ACCESS_CODE) only accepts the environment variable.
 """
 import contextlib
+import copy
 import json
 import logging
 import os
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from . import remote
-from .db import get_conn
 
 logger = logging.getLogger("imagen.providers")
 
@@ -56,6 +57,8 @@ def put_setting(conn, key: str, value: str) -> None:
 
 def read_vertex() -> tuple[str | None, str]:
     """Return (project, location); location falls back to the default."""
+    from .db import get_conn
+
     with get_conn() as conn:
         project = _get(conn, PROJECT_KEY)
         location = _get(conn, LOCATION_KEY) or DEFAULT_LOCATION
@@ -69,6 +72,8 @@ def _enabled_key(provider_id: str) -> str:
 
 
 def enabled_map() -> dict[str, bool]:
+    from .db import get_conn
+
     with get_conn() as conn:
         out = {}
         for pid, default in DEFAULT_ENABLED.items():
@@ -83,6 +88,8 @@ def is_enabled(provider_id: str) -> bool:
 
 def set_enabled(provider_id: str, enabled: bool) -> dict[str, bool]:
     """Store one switch. Raises ValueError when it would turn the last one off."""
+    from .db import get_conn
+
     current = enabled_map()
     nxt = {**current, provider_id: enabled}
     if not any(nxt.values()):
@@ -96,13 +103,24 @@ def set_enabled(provider_id: str, enabled: bool) -> dict[str, bool]:
 
 _lock = threading.Lock()
 _memory_key: str | None = None
+_memory_secrets: dict = {}
+
+
+def _is_env_only() -> bool:
+    from .cloud_config import is_cloud_mode
+
+    return remote.is_server_auth() or is_cloud_mode()
+
+
+def _raw_secrets_path() -> Path | None:
+    raw = (os.environ.get("IMAGEN_SECRETS_PATH") or "").strip()
+    return Path(raw) if raw else None
 
 
 def _secrets_path() -> Path | None:
-    if remote.is_server_auth():
+    if _is_env_only():
         return None
-    raw = os.environ.get("IMAGEN_SECRETS_PATH")
-    return Path(raw) if raw else None
+    return _raw_secrets_path()
 
 
 def _env_key() -> str | None:
@@ -142,7 +160,7 @@ def gemini_key() -> tuple[str | None, str | None]:
     env = _env_key()
     if env:
         return env, "env"
-    if remote.is_server_auth():
+    if _is_env_only():
         return None, None
     path = _secrets_path()
     with _lock:
@@ -158,7 +176,7 @@ def key_storage() -> str:
     """Where a saved key goes: env | env_only | file | memory."""
     if _env_key():
         return "env"
-    if remote.is_server_auth():
+    if _is_env_only():
         return "env_only"
     return "file" if _secrets_path() is not None else "memory"
 
@@ -166,7 +184,7 @@ def key_storage() -> str:
 def _check_writable() -> None:
     if _env_key():
         raise KeyFromEnv()
-    if remote.is_server_auth():
+    if _is_env_only():
         raise KeyEnvOnly()
 
 
@@ -202,3 +220,32 @@ def delete_gemini_key() -> None:
 
 def last4(key: str | None) -> str | None:
     return key[-4:] if key else None
+
+
+def read_secrets() -> dict:
+    """Read secrets.json (or in-memory fallback) under the shared secrets lock."""
+    path = _raw_secrets_path()
+    with _lock:
+        if path is None:
+            return copy.deepcopy(_memory_secrets)
+        return _read_file(path)
+
+
+def update_secrets(mutator: Callable[[dict], bool | None]) -> dict:
+    """Atomically read, mutate, and write secrets.json under the shared lock.
+
+    Preserves unrelated keys such as ``gemini_api_key`` and ``cloud_tokens``.
+    If ``mutator`` returns ``False`` the write is skipped.
+    """
+    path = _raw_secrets_path()
+    with _lock:
+        data = copy.deepcopy(_memory_secrets) if path is None else _read_file(path)
+        if mutator(data) is False:
+            return data
+        data["version"] = SECRETS_VERSION
+        if path is None:
+            _memory_secrets.clear()
+            _memory_secrets.update(data)
+        else:
+            _atomic_write(path, data)
+        return data

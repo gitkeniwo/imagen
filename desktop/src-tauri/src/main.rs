@@ -148,6 +148,21 @@ fn return_to_current(app: AppHandle) -> Result<(), String> {
     library::return_to_current(app)
 }
 
+#[tauri::command]
+fn connect_cloud(app: AppHandle) -> Result<(), String> {
+    library::connect_cloud(app)
+}
+
+#[tauri::command]
+fn list_cloud_libraries(app: AppHandle) -> Vec<serde_json::Value> {
+    library::list_cloud(app)
+}
+
+#[tauri::command]
+fn open_cloud_library(app: AppHandle, id: String) -> Result<(), String> {
+    library::open_cloud(app, id)
+}
+
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let pkg = app.package_info();
     let about = AboutMetadata {
@@ -377,6 +392,9 @@ fn main() {
             list_recent_libraries,
             open_recent_library,
             open_library_path,
+            connect_cloud,
+            list_cloud_libraries,
+            open_cloud_library,
             popover::menubar_state,
             popover::menubar_resize,
             popover::menubar_close,
@@ -481,6 +499,31 @@ fn main() {
                         quit::debug_show_hud(&dev);
                     }
                 });
+                // Drive page actions without clicking:
+                // `IMAGEN_DEV_ACTIONS="8:open-cloud/<id> 16:open-recent/0"`
+                // (seconds after start, then the action).
+                if let Ok(raw) = std::env::var("IMAGEN_DEV_ACTIONS") {
+                    let actions = handle.clone();
+                    std::thread::spawn(move || {
+                        let started = std::time::Instant::now();
+                        for (at, action) in raw
+                            .split_whitespace()
+                            .filter_map(|item| item.split_once(':'))
+                        {
+                            let (Ok(at), Ok(url)) = (
+                                at.parse::<u64>(),
+                                tauri::Url::parse(&format!("imagen-action://{action}")),
+                            ) else {
+                                continue;
+                            };
+                            let at = std::time::Duration::from_secs(at);
+                            std::thread::sleep(at.saturating_sub(started.elapsed()));
+                            backend::log_line(&actions, &format!("dev action: {url}"));
+                            library::handle_action_url(&actions, &url);
+                        }
+                    });
+                }
+
                 // Exercise the copy-image action without a right-click.
                 if let Ok(raw) = std::env::var("IMAGEN_DEV_COPY_IMAGE") {
                     if let Ok(image_id) = raw.trim().parse::<i64>() {

@@ -112,23 +112,26 @@ def to_jpeg(data: bytes) -> bytes:
     """
     from PIL import Image
 
-    with Image.open(io.BytesIO(data)) as im:
-        icc = im.info.get("icc_profile")
-        if im.mode == "P":
-            im = im.convert("RGBA")
-        if im.mode in ("RGBA", "LA"):
-            rgba = im.convert("RGBA")
-            out = Image.new("RGB", rgba.size, (255, 255, 255))
-            out.paste(rgba, mask=rgba.getchannel("A"))
-        elif im.mode != "RGB":
-            out = im.convert("RGB")
-        else:
-            out = im
-        buf = io.BytesIO()
-        kwargs = {"quality": JPEG_QUALITY}
-        if icc:
-            kwargs["icc_profile"] = icc
-        out.save(buf, format="JPEG", **kwargs)
+    from .. import storage
+
+    with storage.IMAGE_DECODE_LOCK:
+        with Image.open(io.BytesIO(data)) as im:
+            icc = im.info.get("icc_profile")
+            if im.mode == "P":
+                im = im.convert("RGBA")
+            if im.mode in ("RGBA", "LA"):
+                rgba = im.convert("RGBA")
+                out = Image.new("RGB", rgba.size, (255, 255, 255))
+                out.paste(rgba, mask=rgba.getchannel("A"))
+            elif im.mode != "RGB":
+                out = im.convert("RGB")
+            else:
+                out = im
+            buf = io.BytesIO()
+            kwargs = {"quality": JPEG_QUALITY}
+            if icc:
+                kwargs["icc_profile"] = icc
+            out.save(buf, format="JPEG", **kwargs)
     return buf.getvalue()
 
 

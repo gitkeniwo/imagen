@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import Login from "./pages/Login";
+import Setup from "./pages/Setup";
 import { RemoteProvider } from "./remote";
 import { ProvidersProvider } from "./useProviders";
 import { I18nProvider } from "./i18n";
@@ -16,9 +17,11 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       <ToastProvider>
         <ConfirmProvider>
           <ContextMenuProvider>
-            {/* /login is served on the LAN listener without a session. */}
+            {/* /login and /setup are served without an active app session. */}
             {location.pathname === "/login" ? (
               <Login />
+            ) : location.pathname === "/setup" ? (
+              <Setup />
             ) : (
               <RemoteProvider>
                 <ProvidersProvider>

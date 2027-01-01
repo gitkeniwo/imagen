@@ -1,48 +1,120 @@
 """Image upload, listing, file serving, metadata edit, delete."""
 import asyncio
-import hashlib
+import io
+import logging
 import os
 import re
 import tempfile
+import time
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from PIL import Image, UnidentifiedImageError
 from starlette.background import BackgroundTask
 
 from .. import imported, storage, tagging
+from ..blobstore import (
+    BlobError,
+    BlobNotFound,
+    BlobUnavailable,
+    InvalidBlobKey,
+    LocalBlobStore,
+    get_blob_store,
+)
 from ..db import GENERATION_SORT_AT, get_conn
 from ..models import ImageConvert, ImageConvertUndo, ImagePatch
 from ..timeline import MAX_IDS_LIMIT, query_timeline
 
 router = APIRouter(prefix="/api/images", tags=["images"])
+logger = logging.getLogger("imagen.images")
+
+CLOUD_MAX_FILE_BYTES = 50 * 1024 * 1024
+CLOUD_MAX_REQUEST_BYTES = 200 * 1024 * 1024
+CLOUD_MAX_IMAGE_PIXELS = 50_000_000
+_UPLOAD_CHUNK_SIZE = 65536
+
+
+async def _read_upload_limited(upload: UploadFile, total_bytes: int) -> tuple[bytes, int]:
+    """Read an upload in chunks, enforcing cloud file and request byte limits."""
+    chunks: list[bytes] = []
+    file_bytes = 0
+    try:
+        while True:
+            chunk = await upload.read(_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            file_bytes += len(chunk)
+            total_bytes += len(chunk)
+            if file_bytes > CLOUD_MAX_FILE_BYTES:
+                raise HTTPException(status_code=413, detail="File exceeds 50 MB limit")
+            if total_bytes > CLOUD_MAX_REQUEST_BYTES:
+                raise HTTPException(status_code=413, detail="Request exceeds 200 MB limit")
+            chunks.append(chunk)
+    finally:
+        await upload.close()
+    return b"".join(chunks), total_bytes
+
+
+def _check_cloud_pixel_limit(data: bytes) -> None:
+    """Inspect image header dimensions before pixel decoding in cloud mode."""
+    try:
+        with Image.open(io.BytesIO(data), formats=storage._FORMATS) as img:
+            width, height = img.size
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail="Image pixel count exceeds 50,000,000 limit",
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Unsupported or corrupt image file") from exc
+    if width * height > CLOUD_MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=413,
+            detail="Image pixel count exceeds 50,000,000 limit",
+        )
 
 
 @router.post("")
 async def upload_images(files: list[UploadFile] = File(...)):
     """Upload one or more images. Returns the stored image rows (deduped)."""
-    payloads = []
-    for f in files:
-        data = await f.read()
-        if data:
-            payloads.append((data, f.filename or "upload", f.content_type or "image/png"))
-
-    # Pillow decode + thumbnailing is CPU-bound — run off the event loop. The
-    # thread opens its own connection (sqlite3 conns are thread-bound).
-    def _store() -> list[dict]:
-        out = []
+    def _store_one(data: bytes, name: str, mime: str) -> dict:
+        row = storage.store_image(data, name, mime, source="upload")
         with get_conn() as conn:
-            for data, name, mime in payloads:
-                out.append(storage.store_image(conn, data, name, mime, source="upload"))
-            tagging.attach_tags(conn, out)
-        return out
+            tagging.attach_tags(conn, [row])
+        return row
 
-    try:
-        out = await asyncio.to_thread(_store)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    cloud = _is_cloud_mode()
+    total_bytes = 0
+    out = []
+    for f in files:
+        if cloud:
+            data, total_bytes = await _read_upload_limited(f, total_bytes)
+        else:
+            data = await f.read()
+            await f.close()
+        if not data:
+            continue
+        try:
+            if cloud:
+                _check_cloud_pixel_limit(data)
+            # Pillow decode + thumbnailing is CPU-bound — run off the event loop.
+            row = await asyncio.to_thread(
+                _store_one,
+                data,
+                f.filename or "upload",
+                f.content_type or "image/png",
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except BlobUnavailable:
+            raise HTTPException(status_code=503, detail="storage_unavailable")
+        finally:
+            del data
+        out.append(row)
     return {"images": storage.public_images(out)}
 
 
@@ -70,34 +142,44 @@ async def import_images(
 
     def _one(data: bytes, name: str, mime: str) -> int | None:
         """Import one file. Returns the new image id, or None if skipped."""
-        sha = hashlib.sha256(data).hexdigest()
-        with get_conn() as conn:
-            if conn.execute("SELECT 1 FROM images WHERE sha256 = ?", (sha,)).fetchone():
-                # Existing: no record, no tag (a binned copy is restored).
-                storage.store_image(conn, data, name, mime, source="upload")
-                return None
-            row = storage.store_image(conn, data, name, mime, source="upload")
+        created = False
+
+        def _post_insert(conn, row: dict) -> None:
+            nonlocal created
+            created = True
             imported.create_bare_record(conn, row["id"])
             if tagId is not None:
                 tagging.apply_tags(conn, [row["id"]], [tagId])
-            conn.commit()
-            return row["id"]
 
+        row = storage.store_image(
+            data, name, mime, source="upload", post_insert=_post_insert
+        )
+        return row["id"] if created else None
+
+    cloud = _is_cloud_mode()
+    total_bytes = 0
     ids: list[int] = []
     skipped = failed = 0
     for f in files:
-        data = await f.read()
-        await f.close()
+        if cloud:
+            data, total_bytes = await _read_upload_limited(f, total_bytes)
+        else:
+            data = await f.read()
+            await f.close()
         if not data:
             failed += 1
             continue
         try:
+            if cloud:
+                _check_cloud_pixel_limit(data)
             new_id = await asyncio.to_thread(
                 _one, data, f.filename or "upload", f.content_type or "image/png"
             )
         except ValueError:
             failed += 1
             continue
+        except BlobUnavailable:
+            raise HTTPException(status_code=503, detail="storage_unavailable")
         finally:
             del data
         if new_id is None:
@@ -343,6 +425,39 @@ def lookup_images(ids: str = Query(...)):
     return {"images": storage.public_images(images)}
 
 
+class _StreamingZipBuffer:
+    """Non-seekable writable buffer that lets ZipFile stream chunks on the fly."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._pos = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        n = len(data)
+        self._buf.extend(data)
+        self._pos += n
+        return n
+
+    def flush(self) -> None:
+        pass
+
+    def drain(self) -> bytes:
+        if not self._buf:
+            return b""
+        out = bytes(self._buf)
+        self._buf.clear()
+        return out
+
+
 @router.get("/batch-download")
 def batch_download(ids: str = Query(...)):
     try:
@@ -351,37 +466,79 @@ def batch_download(ids: str = Query(...)):
         raise HTTPException(status_code=400, detail="ids must be comma-separated integers")
     if not id_list:
         raise HTTPException(status_code=400, detail="No valid ids provided")
-    # Build the archive on disk (system temp dir), not in memory: holding the
-    # whole ZIP in a BytesIO cost ~2x the selected originals. Images are
-    # already compressed, so ZIP_STORED skips pointless deflate CPU.
-    tmp = tempfile.NamedTemporaryFile(prefix="imagen-batch-", suffix=".zip", delete=False)
-    tmp_path = tmp.name
-    try:
-        with tmp, zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
-            with get_conn() as conn:
-                for image_id in id_list:
-                    row = storage.get_image(conn, image_id)
-                    if not row:
-                        continue
-                    path = storage.file_on_disk(row)
-                    if not path.exists():
-                        continue
-                    # download_name drops directory parts, so a crafted upload
-                    # name like "../../x" cannot escape the folder on unzip.
-                    zf.write(path, f"{image_id}_{download_name(row)}")
-    except BaseException:
-        os.unlink(tmp_path)
-        raise
-    # BackgroundTask runs after the response finishes or the client disconnects.
-    return FileResponse(
-        tmp_path,
-        media_type="application/zip",
-        headers={
-            "Content-Disposition": "attachment; filename=images.zip",
-            "Cache-Control": "private, no-store",
-        },
-        background=BackgroundTask(os.unlink, tmp_path),
-    )
+
+    store = get_blob_store()
+    headers = {
+        "Content-Disposition": "attachment; filename=images.zip",
+        "Cache-Control": "private, no-store",
+    }
+    if isinstance(store, LocalBlobStore):
+        # Build the archive on disk (system temp dir), not in memory: holding the
+        # whole ZIP in a BytesIO cost ~2x the selected originals. Images are
+        # already compressed, so ZIP_STORED skips pointless deflate CPU.
+        tmp = tempfile.NamedTemporaryFile(prefix="imagen-batch-", suffix=".zip", delete=False)
+        tmp_path = tmp.name
+        try:
+            with tmp, zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+                with get_conn() as conn:
+                    for image_id in id_list:
+                        row = storage.get_image(conn, image_id)
+                        if not row:
+                            continue
+                        path = storage.file_on_disk(row)
+                        if not path.exists():
+                            continue
+                        # download_name drops directory parts, so a crafted upload
+                        # name like "../../x" cannot escape the folder on unzip.
+                        zf.write(path, f"{image_id}_{download_name(row)}")
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+        # BackgroundTask runs after the response finishes or the client disconnects.
+        return FileResponse(
+            tmp_path,
+            media_type="application/zip",
+            headers=headers,
+            background=BackgroundTask(os.unlink, tmp_path),
+        )
+
+    # Non-local / cloud mode: stream ZIP directly without writing a temp file to disk.
+    with get_conn() as conn:
+        rows = [
+            row
+            for image_id in id_list
+            if (row := storage.get_image(conn, image_id)) is not None
+        ]
+
+    def _stream_zip():
+        buf = _StreamingZipBuffer()
+        now_dt = time.localtime()[:6]
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for row in rows:
+                key = storage.blob_key_for(row["file_path"])
+                try:
+                    reader = store.open(key)
+                except BlobNotFound:
+                    continue
+                arcname = f"{row['id']}_{download_name(row)}"
+                zinfo = zipfile.ZipInfo(arcname, date_time=now_dt)
+                try:
+                    with zf.open(zinfo, "w") as entry:
+                        for chunk in reader.iter_chunks():
+                            entry.write(chunk)
+                            out = buf.drain()
+                            if out:
+                                yield out
+                    out = buf.drain()
+                    if out:
+                        yield out
+                finally:
+                    reader.close()
+        out = buf.drain()
+        if out:
+            yield out
+
+    return StreamingResponse(_stream_zip(), media_type="application/zip", headers=headers)
 
 
 @router.get("/bin")
@@ -413,10 +570,11 @@ def empty_bin():
                 "SELECT * FROM images WHERE deleted_at IS NOT NULL"
             ).fetchall()
         ]
-        for row in rows:
-            _purge(conn, row)
-        conn.commit()
-    return {"purged": len(rows)}
+    purged = 0
+    for row in rows:
+        if _purge_locked(row):
+            purged += 1
+    return {"purged": purged}
 
 
 DERIVED_PROMPT_CHARS = 200
@@ -554,9 +712,6 @@ def _serve(image_id: int, col: str, request: Request):
     if not row:
         raise HTTPException(status_code=404, detail="Image not found")
     thumb = col == "thumb_path"
-    path = storage.file_on_disk(row, thumb=thumb)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="File missing on disk")
     # IDs restart at 1 in every library and the desktop origin never changes,
     # so a cached /api/images/7/thumb from one library used to show up in the
     # next one. The frontend now adds ?v=<sha256 prefix>: such a URL names
@@ -569,17 +724,53 @@ def _serve(image_id: int, col: str, request: Request):
         cache = "private, max-age=31536000, immutable"
     else:
         cache = "private, no-cache"
-    etag = f'"{row["sha256"]}-t{path.stat().st_size}"' if thumb else f'"{row["sha256"]}"'
-    headers = {"Cache-Control": cache, "ETag": etag}
-    if etag in request.headers.get("if-none-match", ""):
-        return Response(status_code=304, headers=headers)
+
     if thumb:
+        try:
+            path = storage.ensure_thumbnail(row["sha256"], row["file_path"])
+        except (BlobNotFound, ValueError):
+            raise HTTPException(status_code=404, detail="File missing on disk")
+        except BlobUnavailable:
+            raise HTTPException(status_code=503, detail="storage_unavailable")
+        etag = f'"{row["sha256"]}-t{path.stat().st_size}"'
+        headers = {"Cache-Control": cache, "ETag": etag}
+        if etag in request.headers.get("if-none-match", ""):
+            return Response(status_code=304, headers=headers)
         # Thumbnails are always WebP (storage._make_thumb), regardless of the
         # original image's MIME type.
         return FileResponse(path, media_type="image/webp", headers=headers)
+
+    etag = f'"{row["sha256"]}"'
+    headers = {"Cache-Control": cache, "ETag": etag}
+    if etag in request.headers.get("if-none-match", ""):
+        return Response(status_code=304, headers=headers)
     filename = download_name(row)
     headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(filename, safe='')}"
-    return FileResponse(path, media_type=row["mime"], headers=headers)
+
+    store = get_blob_store()
+    if isinstance(store, LocalBlobStore):
+        path = storage.file_on_disk(row, thumb=False)
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="File missing on disk")
+        return FileResponse(path, media_type=row["mime"], headers=headers)
+
+    key = storage.blob_key_for(row["file_path"])
+    try:
+        reader = store.open(key)
+    except BlobNotFound:
+        raise HTTPException(status_code=404, detail="File missing on disk")
+    except BlobUnavailable:
+        raise HTTPException(status_code=503, detail="storage_unavailable")
+
+    headers["Content-Length"] = str(reader.size)
+
+    def _iter_blob():
+        try:
+            yield from reader.iter_chunks()
+        finally:
+            reader.close()
+
+    return StreamingResponse(_iter_blob(), media_type=row["mime"], headers=headers)
 
 
 @router.patch("/{image_id}")
@@ -648,15 +839,19 @@ def purge_image(image_id: int):
     'deleted' placeholder); purged input slots simply disappear."""
     with get_conn() as conn:
         row = storage.get_image(conn, image_id)
-        if not row:
-            raise HTTPException(status_code=404, detail="Image not found")
-        _purge(conn, row)
-        conn.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if not _purge_locked(row):
+        raise HTTPException(status_code=404, detail="Image not found")
     return {"purged": image_id}
 
 
-def _purge(conn, row) -> None:
-    """Detach lineage/tags, delete the images row, and unlink its files."""
+def _is_cloud_mode() -> bool:
+    return os.environ.get("IMAGEN_MODE") == "cloud"
+
+
+def _delete_image_db_rows(conn, row) -> None:
+    """Detach lineage/tags/marks and delete the ``images`` row."""
     image_id = row["id"]
     conn.execute(
         "UPDATE generations SET output_image_id = NULL WHERE output_image_id = ?",
@@ -671,9 +866,87 @@ def _purge(conn, row) -> None:
         "UPDATE series SET best_image_id = NULL WHERE best_image_id = ?", (image_id,)
     )
     conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
-    # Best-effort file cleanup (resolve by basename within current data dir).
-    for thumb in (False, True):
+
+
+def _enqueue_pending_delete(conn, row) -> None:
+    """Queue an unreferenced blob for delayed S3 deletion in cloud mode."""
+    sha = row["sha256"]
+    if conn.execute("SELECT 1 FROM images WHERE sha256 = ?", (sha,)).fetchone():
+        return
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS pending_object_deletes (
+               sha256 TEXT PRIMARY KEY,
+               ext TEXT NOT NULL,
+               byte_size INTEGER NOT NULL,
+               delete_after TEXT NOT NULL
+           )"""
+    )
+    ext = Path(row["file_path"] or "").suffix.lstrip(".")
+    if not ext:
+        ext = storage._EXT.get((row["mime"] or "").lower(), "png")
+    delete_after = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat(
+        timespec="microseconds"
+    )
+    conn.execute(
+        """INSERT INTO pending_object_deletes (sha256, ext, byte_size, delete_after)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET
+               ext = excluded.ext,
+               byte_size = excluded.byte_size,
+               delete_after = excluded.delete_after""",
+        (sha, ext, int(row["byte_size"] or 0), delete_after),
+    )
+
+
+def _cleanup_purged_files(row, still_used: bool) -> None:
+    """Remove local thumbnail and (in local mode) the original blob."""
+    if still_used:
+        return
+    if not _is_cloud_mode():
+        store = get_blob_store()
         try:
-            storage.file_on_disk(row, thumb=thumb).unlink(missing_ok=True)
-        except OSError:
-            pass
+            store.delete(storage.blob_key_for(row["file_path"]))
+        except InvalidBlobKey:
+            if isinstance(store, LocalBlobStore):
+                try:
+                    storage.file_on_disk(row, thumb=False).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except BlobError as exc:
+            logger.warning("Failed to delete blob for %s: %s", row["sha256"], exc)
+    try:
+        storage.file_on_disk(row, thumb=True).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _purge_locked(row: dict) -> bool:
+    """Purge one image row under ``sha_lock``: commit DB before deleting blob."""
+    sha = row["sha256"]
+    image_id = row["id"]
+    with storage.sha_lock(sha):
+        with get_conn() as conn:
+            current = storage.get_image(conn, image_id)
+            if not current:
+                return False
+            _delete_image_db_rows(conn, current)
+            if _is_cloud_mode():
+                _enqueue_pending_delete(conn, current)
+            conn.commit()
+            still_used = bool(
+                conn.execute("SELECT 1 FROM images WHERE sha256 = ?", (sha,)).fetchone()
+            )
+        _cleanup_purged_files(current, still_used)
+    return True
+
+
+def _purge(conn, row) -> None:
+    """Detach lineage/tags, delete the images row, commit, and clean up files."""
+    _delete_image_db_rows(conn, row)
+    if _is_cloud_mode():
+        _enqueue_pending_delete(conn, row)
+    conn.commit()
+    still_used = bool(
+        conn.execute("SELECT 1 FROM images WHERE sha256 = ?", (row["sha256"],)).fetchone()
+    )
+    _cleanup_purged_files(row, still_used)

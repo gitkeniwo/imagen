@@ -340,6 +340,9 @@
           noLibTitle: "没有打开图库",
           noLibBody: "选择图库后，Imagen 会在后台运行，远程访问和菜单栏状态恢复。",
           tooMany: "访问码错误次数过多，远程访问已自动关闭。重新打开前建议先换一个新访问码。",
+          cloudPaused: "远程访问已暂停",
+          cloudBlurb: "当前打开的是云端图库，其他设备请直接访问它的网址。切回本地图库后，远程访问按原设置恢复。",
+          cloudAddress: "云端地址",
           anon: "本网络正在使用",
           moreDevices: "还有 {n} 台…"
         },
@@ -393,6 +396,9 @@
           noLibTitle: "No library open",
           noLibBody: "Pick a library and Imagen runs in the background again, remote access included.",
           tooMany: "Remote access was turned off after too many wrong codes. Consider a new code before turning it back on.",
+          cloudPaused: "Remote access paused",
+          cloudBlurb: "A cloud library is open, so other devices use its address directly. Remote access returns as it was when you switch back to a local library.",
+          cloudAddress: "CLOUD ADDRESS",
           anon: "Active on this network",
           moreDevices: "+{n} more"
         }
@@ -498,7 +504,7 @@
           '" aria-checked="' + (opts.switch ? "true" : "false") + '" aria-label="' +
           esc(t("remote")) + '" data-action="toggle-remote"><span class="knob"></span></button>';
         return '<div class="head"><span class="chip">' + glyph(18) + "</span>" +
-          '<div class="head-text"><span class="head-title">' + esc(t("remote")) + "</span>" +
+          '<div class="head-text"><span class="head-title">' + esc(opts.title || t("remote")) + "</span>" +
           '<span class="sub">' + dot + esc(opts.status) + "</span></div>" + sw + "</div>";
       }
 
@@ -675,6 +681,25 @@
           svg("lock", 13) + esc(t("offFact")) + "</span></div>" + footer(false);
       }
 
+      function renderCloud() {
+        var cloud = state.cloud;
+        var copied = copiedWhat === "cloud" && Date.now() - copiedAt < 1200;
+        var html = header({ title: cloud.name, status: t("cloudPaused"), switch: null }) +
+          '<div class="off-body"><span>' + esc(t("cloudBlurb")) + "</span></div>";
+        if (cloud.url) {
+          html += '<div class="sec"><div class="sec-head"><span class="label">' +
+            esc(t("cloudAddress")) + '</span><span class="hint">' + esc(t("clickToCopy")) +
+            "</span></div>" + rowsOpen() + row({
+              action: "copy-cloud",
+              label: "Copy " + cloud.url,
+              icon: svg("globe", 14),
+              inner: '<span class="mono">' + esc(cloud.host) + "</span>",
+              trailing: '<span class="kbd">' + (copied ? esc(t("copied")) : "⌘C") + "</span>"
+            }) + "</div></div>";
+        }
+        return html + footer(false);
+      }
+
       function renderBlocked(st) {
         var note;
         if (st.reason === "firewall") {
@@ -729,6 +754,8 @@
           html = renderStopped();
         } else if (state.backend !== "healthy" || !state.status) {
           html = renderStarting();
+        } else if (state.cloud) {
+          html = renderCloud();
         } else if (st.state === "blocked") {
           html = renderBlocked(st);
         } else if (st.state === "off") {
@@ -737,7 +764,7 @@
           html = renderMain(st);
         }
         pop.innerHTML = html;
-        pop.setAttribute("aria-label", t("remote"));
+        pop.setAttribute("aria-label", state.cloud ? state.cloud.name : t("remote"));
         scheduleResize();
       }
 
@@ -775,6 +802,9 @@
             break;
           case "copy-address":
             copy("address");
+            break;
+          case "copy-cloud":
+            copy("cloud");
             break;
           case "copy-local":
             copy("local");
@@ -851,7 +881,7 @@
           var selection = window.getSelection ? String(window.getSelection()) : "";
           if (!selection) {
             event.preventDefault();
-            copy("address");
+            copy(state && state.cloud ? "cloud" : "address");
           }
           return;
         }

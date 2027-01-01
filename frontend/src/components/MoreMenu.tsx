@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
 import type { PanelCounts } from "../usePanelCounts";
 import Icon from "./ui/Icon";
+import CloudIndicator from "./CloudIndicator";
 import { RemoteChip } from "./RemoteIndicator";
 import { useRemote } from "../remote";
 import appIcon from "../assets/app-icon.png";
@@ -21,7 +22,8 @@ export default function MoreMenu({
   onOpenSettings: () => void;
 }) {
   const { t } = useI18n();
-  const { remote } = useRemote();
+  const { remote, session } = useRemote();
+  const isCloud = session?.kind === "cloud";
 
   const row = (
     icon: "favorite" | "drafts" | "bin" | "usage" | "settings",
@@ -49,7 +51,7 @@ export default function MoreMenu({
       <header className="phone-head">
         <img className="phone-logo" src={appIcon} alt="" />
         <h1>{t("tab_more")}</h1>
-        {remote && <RemoteChip />}
+        {isCloud ? <CloudIndicator /> : remote ? <RemoteChip /> : null}
       </header>
 
       <main className="phone-body phone-body-wide">

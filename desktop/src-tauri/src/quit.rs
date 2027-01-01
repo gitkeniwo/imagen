@@ -163,7 +163,22 @@ fn show_hud(app: &AppHandle, running: u64) -> bool {
     };
     position_hud(app, &window);
     let lang = tray::state(app).lang.unwrap_or_else(|| "zh".to_string());
-    let (title, sub) = if lang == "en" {
+    let cloud = crate::library::is_cloud_library(app);
+    let (title, sub) = if lang == "en" && cloud {
+        (
+            "Hold ⌘Q to quit".to_string(),
+            if running == 1 {
+                "1 task not submitted yet".to_string()
+            } else {
+                format!("{running} tasks not submitted yet")
+            },
+        )
+    } else if cloud {
+        (
+            "按住 ⌘Q 退出".to_string(),
+            format!("还有 {running} 个任务尚未提交"),
+        )
+    } else if lang == "en" {
         (
             "Hold ⌘Q to quit".to_string(),
             if running == 1 {

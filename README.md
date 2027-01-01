@@ -284,6 +284,24 @@ proxy or reach it by a hostname, list that name:
 `-e IMAGEN_ALLOWED_HOSTS=imagen.example.lan` (comma-separated; `*` disables
 the check).
 
+## Cloud Library
+
+You can also deploy Imagen as a single-user cloud library on any container host
+with an S3-compatible object bucket (Cloudflare R2, AWS S3, MinIO, etc.):
+
+- Original images are stored in a private S3-compatible bucket and proxied
+  through the authenticated backend.
+- SQLite metadata and local WebP thumbnails live on a persistent disk volume
+  continuously replicated to S3 by Litestream 0.5, with automatic pre-upgrade
+  snapshots and 14-day delayed object deletion.
+- Browser access is protected by WebAuthn passkeys (plus a single-use recovery
+  code), and generation credentials (`IMAGEN_GEMINI_API_KEY` or
+  `IMAGEN_GOOGLE_CREDENTIALS_JSON`) are optional.
+
+See [docs/deploy-cloud.md](docs/deploy-cloud.md) and
+[.env.example](.env.example) for requirements, environment variables, setup,
+backup/restore, and domain-change instructions.
+
 ## Migrating to a New Machine
 
 Three things make up this app, and two of them live **outside the repo**:
