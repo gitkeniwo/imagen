@@ -1891,6 +1891,29 @@ export interface CloudUploadStatus {
   error: { code: string; update_side?: "local" | "cloud" } | null;
 }
 
+export interface OriginalFile {
+  id: number;
+  name: string;
+  file: string;
+}
+
+export interface OriginalsScan {
+  total: number;
+  checked: number;
+  next: number | null;
+  changed: OriginalFile[];
+  broken: OriginalFile[];
+}
+
+export const originalsApi = {
+  async scan(after: number): Promise<OriginalsScan> {
+    return handle(await fetch(`/api/originals/scan?after=${after}`, { method: "POST" }));
+  },
+  async refresh(ids: number[]): Promise<{ refreshed: number; duplicates: number }> {
+    return handle(await fetch("/api/originals/refresh", jsonInit("POST", { ids })));
+  },
+};
+
 export const cloudUploadApi = {
   async status(): Promise<CloudUploadStatus> {
     return handle(await fetch("/api/cloud-upload", { cache: "no-store" }));
