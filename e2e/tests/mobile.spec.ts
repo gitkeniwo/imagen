@@ -94,6 +94,26 @@ test("selection uses the floating bar above the tab bar; long-press a selected i
   await expect(page.locator(".library-grid .lib-tile.selected")).toHaveCount(0);
 });
 
+test("double-tap in the viewer toggles full screen", async ({ page }) => {
+  await tap(page, await shownLibTile(page, "landscape-alps.jpg"));
+  const viewer = page.locator(".viewer-overlay");
+  const info = viewer.getByRole("complementary", { name: "Image info" });
+  const image = viewer.locator(".zoom-layer img");
+  const doubleTap = async () => {
+    const box = (await image.boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.touchscreen.tap(x, y);
+    await page.touchscreen.tap(x, y);
+  };
+  await expect(info).toBeVisible();
+  await doubleTap();
+  await expect(info).toBeHidden();
+  await page.screenshot({ path: test.info().outputPath("phone-full.png") });
+  await doubleTap();
+  await expect(info).toBeVisible();
+});
+
 test("tap opens the viewer; no hover preview is left behind", async ({ page }) => {
   await tap(page, (await shownLibTile(page, "landscape-alps.jpg")));
   const v = page.locator(".viewer-overlay");

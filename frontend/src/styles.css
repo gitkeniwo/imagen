@@ -1758,6 +1758,7 @@ body:has(.viewer-overlay:not(.nested)) .overlay:not(.confirm-overlay) { z-index:
 .viewer-window.panel-hidden:not(.phone) .viewer-count { display: none; }
 .viewer-phone-count { font-size: var(--fs-base); font-weight: 600; opacity: 0.85; font-variant-numeric: tabular-nums; }
 .viewer-phone-menu { display: inline-flex; }
+.viewer-phone-menu .icon-button:not(:hover) { color: #fff; }
 .zoom-hud {
   position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
   display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 12px;

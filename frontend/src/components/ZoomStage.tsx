@@ -4,8 +4,7 @@ import { useI18n } from "../i18n";
 import { IconButton } from "./ui/Button";
 import Icon from "./ui/Icon";
 import { displayName } from "../displayName";
-import { useViewerMinimap } from "../viewerPrefs";
-import { useIsPhone } from "../useIsPhone";
+import { useViewerDoubleClick, useViewerMinimap } from "../viewerPrefs";
 import {
   openContextMenuFromEvent,
   openContextMenuFromKeyboard,
@@ -17,8 +16,9 @@ import {
 //   fills the stage on its limiting axis. Zoom is capped at 8× fit.
 // - Pinch: WebKit `gesture*` events (WKWebView, Safari) and Chromium's
 //   ctrl+wheel; both are cancelled so the app's own page zoom never kicks in.
-//   Two-finger scroll and mouse drag pan. Double-click enters and leaves full
-//   screen; on a phone, double-tap zooms in from Fit and back.
+//   Two-finger scroll and mouse drag pan. Double-click (double-tap) either
+//   enters and leaves full screen or zooms in from Fit and back, as set in
+//   Preferences.
 // - Only the wrapper's transform changes; updates are batched per frame and
 //   `will-change` is set only while a gesture is running.
 // - The thumbnail paints first; the original is decoded off-screen
@@ -70,8 +70,8 @@ export default function ZoomStage({
   children?: ReactNode;
 }) {
   const { t } = useI18n();
-  const phone = useIsPhone();
   const [showMini] = useViewerMinimap();
+  const [doubleClick] = useViewerDoubleClick();
   const stageRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState<View>({ s: 1, x: 0, y: 0 });
@@ -469,7 +469,7 @@ export default function ZoomStage({
     window.clearTimeout(controlsClickTimer.current);
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest("button")) return;
-    if (!phone) {
+    if (doubleClick === "fullscreen") {
       onTogglePanel();
       return;
     }

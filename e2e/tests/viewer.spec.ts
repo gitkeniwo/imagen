@@ -143,9 +143,28 @@ test("double-click toggles full screen; zoomed edge zones page", async ({ page }
 
   await page.mouse.click(stage.x + stage.width - 20, y);
   await expect(viewerTitle(page)).not.toHaveText(name);
+  // The next image opens at Fit; zoom it once it is in place.
+  const fit = v.getByRole("button", { name: "Fit", exact: true });
+  await expect(fit).toHaveAttribute("aria-pressed", "true");
   await zoomIn.click();
+  await expect(fit).toHaveAttribute("aria-pressed", "false");
   await page.mouse.click(stage.x + 20, y);
   await expect(viewerTitle(page)).toHaveText(name);
+});
+
+test("double-click can be set to zoom instead", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Preferences" }).click();
+  await page.getByRole("button", { name: "Zoom", exact: true }).click();
+  await page.keyboard.press("Escape");
+  await (await shownLibTile(page, "landscape-alps.jpg")).click();
+  const v = viewer(page);
+  const fit = v.getByRole("button", { name: "Fit", exact: true });
+  await v.locator(".zoom-layer img").dblclick();
+  await expect(fit).toHaveAttribute("aria-pressed", "false");
+  await expect(v.getByRole("complementary", { name: "Image info" })).toBeVisible();
+  await v.locator(".zoom-layer img").dblclick();
+  await expect(fit).toHaveAttribute("aria-pressed", "true");
 });
 
 test("the zoom position map can be turned off in Preferences", async ({ page }) => {

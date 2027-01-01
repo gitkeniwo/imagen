@@ -8,7 +8,7 @@ import {
   settingsApi,
 } from "../api";
 import { useI18n } from "../i18n";
-import { useViewerMinimap } from "../viewerPrefs";
+import { useViewerDoubleClick, useViewerMinimap } from "../viewerPrefs";
 import Icon, { type IconName } from "./ui/Icon";
 import { Button, IconButton } from "./ui/Button";
 import Segmented from "./ui/Segmented";
@@ -70,6 +70,7 @@ export default function SettingsModal({
 }) {
   const { t, lang, setLang } = useI18n();
   const [minimap, setMinimap] = useViewerMinimap();
+  const [doubleClick, setDoubleClick] = useViewerDoubleClick();
   const { remote, hostName, device, role, signOut, session, cloudApp } = useRemote();
   const askConfirm = useConfirm();
   const toast = useToast();
@@ -566,6 +567,20 @@ export default function SettingsModal({
                     onClick={() => setUndoSeconds(Math.min(60, undoSeconds + 1))}
                   />
                 </div>
+              </div>
+              <div className="settings-pref-row">
+                <span className="settings-pref-label">
+                  {t("viewer_double_click")}
+                  <span className="muted small">{t("viewer_double_click_hint")}</span>
+                </span>
+                <Segmented
+                  value={doubleClick}
+                  onChange={setDoubleClick}
+                  options={[
+                    { value: "fullscreen", label: t("viewer_double_click_fullscreen") },
+                    { value: "zoom", label: t("viewer_double_click_zoom") },
+                  ]}
+                />
               </div>
               <div className="settings-pref-row">
                 <span className="settings-pref-label">
