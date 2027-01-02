@@ -224,7 +224,7 @@ export default function ImageViewer({
   // Phone: user-dragged sheet height in px (null = content-sized, capped by CSS).
   const [sheetH, setSheetH] = useState<number | null>(null);
   const sideRef = useRef<HTMLElement>(null);
-  const dragRef = useRef<{ y: number; h: number; max: number } | null>(null);
+  const dragRef = useRef<{ y: number; h: number; max: number; moved?: boolean } | null>(null);
   const onHandleDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const side = sideRef.current;
     const win = side?.parentElement;
@@ -235,11 +235,24 @@ export default function ImageViewer({
   const onHandleMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const d = dragRef.current;
     if (!d) return;
+    // A few pixels of jitter in a tap must not pin the height.
+    if (!d.moved && Math.abs(e.clientY - d.y) < 4) return;
+    d.moved = true;
     setSheetH(Math.round(Math.min(d.max, Math.max(120, d.h + d.y - e.clientY))));
   };
   const onHandleUp = () => {
     dragRef.current = null;
   };
+
+  // Grab bar, title and meta line all drag the phone drawer.
+  const sheetDrag = phone
+    ? {
+        onPointerDown: onHandleDown,
+        onPointerMove: onHandleMove,
+        onPointerUp: onHandleUp,
+        onPointerCancel: onHandleUp,
+      }
+    : undefined;
 
   useEffect(() => {
     itemsRef.current = items;
@@ -1136,10 +1149,7 @@ export default function ImageViewer({
               className="viewer-sheet-handle"
               role="separator"
               aria-orientation="horizontal"
-              onPointerDown={onHandleDown}
-              onPointerMove={onHandleMove}
-              onPointerUp={onHandleUp}
-              onPointerCancel={onHandleUp}
+              {...sheetDrag}
               onDoubleClick={() => setSheetH(null)}
             />
           )}
@@ -1164,7 +1174,7 @@ export default function ImageViewer({
                 ))}
               </nav>
             )}
-            <div className="viewer-head">
+            <div className="viewer-head" {...sheetDrag}>
               <h2 className="viewer-name">{displayName(current, t)}</h2>
               <IconButton
                 className={`viewer-star${starred ? " is-starred" : ""}`}
@@ -1190,7 +1200,7 @@ export default function ImageViewer({
                 onClick={close}
               />
             </div>
-            <div className="viewer-meta">
+            <div className="viewer-meta" {...sheetDrag}>
               <span className={`badge source-badge ${source}`}>
                 <Icon name={source === "upload" ? "uploaded" : "generated"} size="sm" />
                 {recordKind === "imported"

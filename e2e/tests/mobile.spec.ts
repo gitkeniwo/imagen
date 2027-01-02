@@ -115,6 +115,27 @@ test("double-tap in the viewer toggles full screen", async ({ page }) => {
   await expect(info).toBeVisible();
 });
 
+test("the viewer drawer drags by its title block too", async ({ page }) => {
+  await tap(page, await shownLibTile(page, "landscape-alps.jpg"));
+  const viewer = page.locator(".viewer-overlay");
+  const side = viewer.getByRole("complementary", { name: "Image info" });
+  // The drawer is content-sized: let the record arrive before measuring.
+  await page.waitForLoadState("networkidle");
+  for (const part of [".viewer-name", ".viewer-meta"]) {
+    const before = (await side.boundingBox())!.height;
+    const box = (await viewer.locator(part).boundingBox())!;
+    const x = box.x + 30;
+    const y = box.y + box.height / 2;
+    // Down first, so there is room whatever the content height is.
+    const dy = part === ".viewer-name" ? 80 : -60;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y + dy, { steps: 5 });
+    await page.mouse.up();
+    expect(Math.abs(before - dy - (await side.boundingBox())!.height)).toBeLessThanOrEqual(2);
+  }
+});
+
 test("tap opens the viewer; no hover preview is left behind", async ({ page }) => {
   await tap(page, (await shownLibTile(page, "landscape-alps.jpg")));
   const v = page.locator(".viewer-overlay");

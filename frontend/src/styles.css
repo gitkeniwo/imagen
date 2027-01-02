@@ -4452,6 +4452,13 @@ button.rm-connpill.lost { background: var(--badge-blocked-bg); border-color: var
     touch-action: none;
     position: relative;
   }
+  /* The title block drags the drawer too, not just the grab bar. */
+  .viewer-window.phone :is(.viewer-head, .viewer-meta) {
+    cursor: ns-resize;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
   .viewer-sheet-handle::after {
     content: "";
     position: absolute;
