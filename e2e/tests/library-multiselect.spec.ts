@@ -167,3 +167,40 @@ test("the selection bar moves the selection to the bin, and fits a narrow window
   await expect(bar(page)).toHaveCount(0);
   expect(await total()).toBe(before - 2);
 });
+
+test("Esc leaves selection mode wherever focus is, and the tag popover marks what was added", async ({ page }) => {
+  await page.getByRole("button", { name: "Select", exact: true }).click();
+  await expect(bar(page)).toBeVisible();
+  await page.locator("body").click({ position: { x: 900, y: 5 } });
+  await page.keyboard.press("Escape");
+  await expect(bar(page)).toHaveCount(0);
+
+  await (await shownLibTile(page, "poster-alps-4k.png")).click({ modifiers: ["ControlOrMeta"] });
+  await bar(page).getByRole("button", { name: "Tags" }).click();
+  const popover = page.getByRole("dialog", { name: "Tags" });
+  await expect(popover).not.toHaveCSS("border-top-style", "none");
+  const chip = popover.locator('.tag-chip[aria-pressed="false"]').first();
+  const name = (await chip.innerText()).replace(/\s*\d+$/, "").trim();
+  await chip.click();
+  await expect(popover.locator('.tag-chip[aria-pressed="true"]').filter({ hasText: name })).toHaveCount(1);
+  await page.screenshot({ path: test.info().outputPath("tag-popover.png") });
+
+  // One Esc per layer: the popover first, then the selection.
+  await page.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(bar(page)).toContainText("1 selected");
+  await page.keyboard.press("Escape");
+  await expect(bar(page)).toHaveCount(0);
+});
+
+test("Esc in the full-screen library leaves the selection before closing the page", async ({ page }) => {
+  await page.getByRole("button", { name: "Manage fullscreen" }).click();
+  const manager = page.locator(".manager-overlay");
+  await manager.locator(".lib-tile").first().click({ modifiers: ["ControlOrMeta"] });
+  await expect(bar(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(bar(page)).toHaveCount(0);
+  await expect(manager).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(manager).toHaveCount(0);
+});

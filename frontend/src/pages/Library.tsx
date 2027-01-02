@@ -507,12 +507,12 @@ export default function Library({
     stopSelect();
   };
 
-  // Remove mode lists only tags on the selected images (union), with how many
-  // of the selection carry each. Fresh lookups, so unloaded rows count too.
+  // Tags on the selected images (union), with how many of the selection carry
+  // each: remove mode lists them, add mode marks the ones all of them have. Fresh lookups, so unloaded rows count too.
   const [tagsVersion, setTagsVersion] = useState(0);
   const [selectedTags, setSelectedTags] = useState<{ tag: Tag; n: number }[]>([]);
   useEffect(() => {
-    if (batchMode !== "remove" || selected.size === 0) {
+    if (!(tagsOpen || batchSheet) || selected.size === 0) {
       setSelectedTags([]);
       return;
     }
@@ -540,7 +540,7 @@ export default function Library({
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchMode, selected, tags, tagsVersion]);
+  }, [tagsOpen, batchSheet, selected, tags, tagsVersion]);
 
   const batchChips =
     batchMode === "remove" ? selectedTags : tags.map((tag) => ({ tag, n: tag.count }));
@@ -1060,15 +1060,10 @@ export default function Library({
     if (target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) {
       return;
     }
-    // Cmd/Ctrl+A selects the whole result (ids only); Esc clears.
+    // Cmd/Ctrl+A selects the whole result (ids only).
     if (!phone && !picker && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "a") {
       event.preventDefault();
       void selectAllResults();
-      return;
-    }
-    if (event.key === "Escape" && (selected.size > 0 || selectMode)) {
-      event.preventDefault();
-      stopSelect();
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1087,6 +1082,33 @@ export default function Library({
   // bottom edge; the grid gets matching bottom padding (`has-selbar`).
   const barVisible = phone ? selectMode : selectMode || selected.size > 0;
   const none = selected.size === 0;
+
+  // Esc leaves the selection wherever focus is (WebKit does not focus a clicked
+  // tile). Capture phase, so the full-screen manager does not close as well.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const stopSelectRef = useRef(stopSelect);
+  stopSelectRef.current = stopSelect;
+  useEffect(() => {
+    if (!barVisible) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      const panel = panelRef.current;
+      if (event.key !== "Escape" || event.defaultPrevented || !panel?.getClientRects().length) return;
+      // A dialog, menu or popover on top, or a text field, handles its own Esc.
+      if (document.querySelector(".viewer-overlay, .overlay, .menu, .sheet, .selbar-popover, .series-popover, .toolbar-popover, .density-popover")) return;
+      const target = event.target as HTMLElement;
+      if (target.closest("textarea, select, input:not([type='checkbox'])")) return;
+      // Behind a full-screen page, the panel underneath keeps its selection.
+      const top = document.querySelector(".picker-overlay") ?? document.querySelector(".manager-overlay");
+      if (top && !top.contains(panel)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stopSelectRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [barVisible]);
+  // The tag chip just clicked, for a one-off pop.
+  const [flashTag, setFlashTag] = useState<number | null>(null);
   const tagEditor = (
     <div className="selbar-tags">
       <Segmented
@@ -1104,12 +1126,26 @@ export default function Library({
             {t(batchMode === "remove" ? "no_tags_on_selected" : "no_tags")}
           </span>
         )}
-        {batchChips.map(({ tag, n }) => (
-          <button key={tag.id} type="button" className="tag-chip" onClick={() => applyBatch(tag.id)}>
-            <Icon name={batchMode === "remove" ? "remove" : "add"} size="sm" /> {tag.name}
-            <span className="tag-count">{n}</span>
-          </button>
-        ))}
+        {batchChips.map(({ tag, n }) => {
+          const on =
+            batchMode !== "remove" && selectedTags.some((s) => s.tag.id === tag.id && s.n === selected.size);
+          return (
+            <button
+              key={tag.id}
+              type="button"
+              className={`tag-chip${on ? " on" : ""}${flashTag === tag.id ? " flash" : ""}`}
+              aria-pressed={batchMode === "remove" ? undefined : on}
+              onClick={() => {
+                setFlashTag(tag.id);
+                void applyBatch(tag.id);
+              }}
+              onAnimationEnd={() => setFlashTag(null)}
+            >
+              <Icon name={batchMode === "remove" ? "remove" : on ? "check" : "add"} size="sm" /> {tag.name}
+              <span className="tag-count">{n}</span>
+            </button>
+          );
+        })}
       </div>
       {batchMode !== "remove" && (
         <div className="tag-create">
@@ -1242,6 +1278,7 @@ export default function Library({
       className={`panel library-panel${compact ? " compact" : ""}${phone ? " phone-panel-inner" : ""}${
         barVisible ? " has-selbar" : ""
       }`}
+      ref={panelRef}
       onKeyDown={onPanelKeyDown}
     >
       {records.dialog}

@@ -5713,7 +5713,13 @@ body.series-dragging, body.series-dragging * { cursor: grabbing !important; user
   .selbar-sep { flex-basis: auto; width: 1px; height: auto; align-self: stretch; margin: var(--space-1) 0; background: var(--border); }
 }
 .library-panel.has-selbar .library-vgrid { margin-bottom: 112px; }
-.selbar-popover { padding: var(--space-3); width: 320px; }
+.selbar-popover {
+  padding: var(--space-3); width: 320px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+.selbar-tags .tag-chip.flash { animation: chipPop 0.3s ease-out; }
+@keyframes chipPop { 40% { transform: scale(1.1); } }
 .selbar-tags { display: flex; flex-direction: column; gap: var(--space-2_5); }
 /* Phone: pinned above the section tab bar (fixed, 16px + ~58px tall). */
 .selbar-anchor.phone { position: fixed; left: 0; right: 0; bottom: calc(86px + env(safe-area-inset-bottom)); z-index: 61; }
