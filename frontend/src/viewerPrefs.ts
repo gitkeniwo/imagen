@@ -15,8 +15,8 @@ const write = (key: string, value: string) => {
   listeners.forEach((listener) => listener());
 };
 
-// The position map shown in a corner of the viewer while zoomed. On by default.
-const readMinimap = () => localStorage.getItem(MINIMAP_KEY) !== "0";
+// The position map shown in a corner of the viewer while zoomed. Off by default.
+const readMinimap = () => localStorage.getItem(MINIMAP_KEY) === "1";
 
 export function useViewerMinimap(): [boolean, (on: boolean) => void] {
   const on = useSyncExternalStore(subscribe, readMinimap);

@@ -117,6 +117,7 @@ test("display names have no milliseconds", async ({ page }) => {
 });
 
 test("double-click toggles full screen; zoomed edge zones page", async ({ page }) => {
+  await page.evaluate(() => localStorage.setItem("imagen.viewer.minimap", "1"));
   await openViewerOn(page, "landscape-alps.jpg");
   const v = viewer(page);
   const info = v.getByRole("complementary", { name: "Image info" });
@@ -167,15 +168,15 @@ test("double-click can be set to zoom instead", async ({ page }) => {
   await expect(fit).toHaveAttribute("aria-pressed", "true");
 });
 
-test("the zoom position map can be turned off in Preferences", async ({ page }) => {
+test("the zoom position map is off until turned on in Preferences", async ({ page }) => {
   await openApp(page);
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Preferences" }).click();
-  await page.getByRole("button", { name: "Off", exact: true }).click();
+  await page.getByRole("button", { name: "On", exact: true }).click();
   await page.keyboard.press("Escape");
   await (await shownLibTile(page, "landscape-alps.jpg")).click();
   const v = viewer(page);
   await v.getByRole("button", { name: "Zoom in" }).click();
   await expect(v.getByRole("button", { name: "Fit", exact: true })).toHaveAttribute("aria-pressed", "false");
-  await expect(v.locator(".zoom-mini")).toHaveCount(0);
+  await expect(v.locator(".zoom-mini")).toHaveCount(1);
 });
